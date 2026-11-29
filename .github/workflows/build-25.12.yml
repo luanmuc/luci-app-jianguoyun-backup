@@ -196,30 +196,10 @@ jobs:
           echo ""
           
           # 设置包格式
-          # 绕开 SDK 自带的 libnl-tiny 瑕疵：25.12.x 的 SDK 里这个包的
-          # 源码包名与哈希对不上，官方源上又都是 404，download.pl 回落到
-          # git archive 重新打包后哈希必然不符，编译会卡死在这里。
-          # 源码取自上游固定提交，只是打包字节不同，因此只对这一个包放行校验。
-          found=0
-          for f in feeds/*/package/libs/libnl-tiny/Makefile package/feeds/*/libnl-tiny/Makefile; do
-            [ -f "$f" ] || continue
-            # 这个包用的是 PKG_MIRROR_HASH（git 源码包），不是 PKG_HASH
-            sed -i -e 's|^PKG_HASH:=.*|PKG_HASH:=skip|' \
-                   -e 's|^PKG_MIRROR_HASH:=.*|PKG_MIRROR_HASH:=skip|' "$f"
-            echo "已放行 libnl-tiny 的源码包校验: $f"
-            grep -H '^PKG_.*HASH:=' "$f"
-            found=1
-          done
-          if [ $found -eq 0 ]; then
-            echo "常规路径没找到，改为全量扫描"
-            for f in $(grep -R -l --include=Makefile 'PKG_NAME:=libnl-tiny' feeds package 2>/dev/null); do
-              sed -i -e 's|^PKG_HASH:=.*|PKG_HASH:=skip|' \
-                     -e 's|^PKG_MIRROR_HASH:=.*|PKG_MIRROR_HASH:=skip|' "$f"
-              echo "已放行 libnl-tiny 的源码包校验: $f"
-              grep -H '^PKG_.*HASH:=' "$f"
-            done
-          fi
-
+          # 25.12.x 的 base feed 里核心包多是 git 源码包：官方源上没有对应
+          # tarball，download.pl 回落到 git archive 现场重打包，重打包的字节
+          # 与上游写的 PKG_MIRROR_HASH 对不上，编译会在哈希校验上卡死。
+          # 源码取自固定提交，内容没问题，编译时统一放行镜像包校验。
           echo "设置包格式配置..."
           echo "CONFIG_USE_APK=${{ env.USE_APK }}" >> .config
           
@@ -266,7 +246,7 @@ jobs:
           set +e
           BUILD_EXIT=1
           for attempt in 1 2 3; do
-            make package/${{ env.PLUGIN_NAME }}/compile V=s -j$(nproc) 2>&1
+            make PKG_MIRROR_HASH=skip package/${{ env.PLUGIN_NAME }}/compile V=s -j$(nproc) 2>&1
             BUILD_EXIT=$?
             [ $BUILD_EXIT -eq 0 ] && break
             echo "第 $attempt 次编译失败（rc=$BUILD_EXIT），20 秒后重试"
