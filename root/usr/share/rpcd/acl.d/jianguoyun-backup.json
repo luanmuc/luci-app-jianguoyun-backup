@@ -6,9 +6,6 @@
 				"jianguoyun-backup"
 			],
 			"file": {
-				"/usr/bin/jianguoyun-backup.sh": [
-					"exec"
-				],
 				"/etc/config/jianguoyun-backup": [
 					"read"
 				],
