@@ -3,7 +3,6 @@
 'require jianguoyun.kit as kit';
 'require poll';
 
-var STATE = { label: '空闲', tone: 'muted' };
 var TEXT = {
 	idle:       [ '空闲', 'muted' ],
 	preparing:  [ '准备中', 'info' ],
@@ -59,10 +58,15 @@ return view.extend({
 		draw();
 		poll.add(refresh, 5);
 
+		/*
+		 * 后端是同步跑的，备份没结束命令就不返回，所以这里不能用「已下发」这种说法，
+		 * 按钮的忙碌态会一直挂到脚本退出。跑完再刷新一次状态。
+		 */
 		function backup(kind) {
-			return kit.exec([ kind ]).then(function () {
-				kit.notify('info', '已在后台开始，进度会自动刷新');
-				setTimeout(refresh, 1500);
+			return kit.exec([ kind ]).then(function (out) {
+				kit.notify('ok', kind === 'full_backup' ? '全量备份完成' : '轻量备份完成');
+				setTimeout(refresh, 500);
+				return out;
 			});
 		}
 
@@ -79,11 +83,11 @@ return view.extend({
 			}, [
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [
 					kit.btn({
-						label: '轻量备份', tone: 'apply', busyText: '已下发…',
+						label: '轻量备份', tone: 'apply', busyText: '备份中，别关页面…',
 						run: function () { return backup('light_backup'); }
 					}),
 					kit.btn({
-						label: '全量备份', tone: 'action', busyText: '已下发…',
+						label: '全量备份', tone: 'action', busyText: '打包中，可能要几分钟…',
 						confirm: '全量备份要打包所有插件，体积大、耗时长。继续？',
 						run: function () { return backup('full_backup'); }
 					})

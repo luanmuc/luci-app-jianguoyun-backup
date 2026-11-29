@@ -7,9 +7,12 @@ var PKG = 'jianguoyun-backup';
 var OFFSET = 47;
 var PREFIX = '{v2}';
 
+var WEEK = [ [ '0', '周日' ], [ '1', '周一' ], [ '2', '周二' ], [ '3', '周三' ],
+             [ '4', '周四' ], [ '5', '周五' ], [ '6', '周六' ] ];
+
 /*
  * 密码在 UCI 里存 {v2}<base64>：每个字符 +47，超过 126 就减 94 绕回可打印区。
- * 和后端 decrypt_password 完全一致，只是让配置文件里不是明文，不是加密。
+ * 和后端 encrypt_password 完全一致，只是让配置文件里不是明文，不是加密。
  */
 function obfuscate(plain) {
 	if (!plain) return '';
@@ -50,24 +53,64 @@ return view.extend({
 		var keepLocal = kit.selectInput({ value: g('keep_local_backup', '0') },
 			[ [ '0', '不保留，只传云端' ], [ '1', '本地也留一份' ] ]);
 
+		/* 一块定时：启用 / 频率 / 时间 / 星期或几号，collect() 把值交回给保存逻辑 */
 		function cronSection(name, title, desc) {
 			var en = E('input', { 'type': 'checkbox' });
 			if (gn(name, 'enabled', '0') === '1') en.checked = true;
 
 			var sch = kit.selectInput({ value: gn(name, 'schedule', 'daily') },
 				[ [ 'daily', '每天' ], [ 'weekly', '每周' ], [ 'monthly', '每月' ] ]);
+
 			var time = kit.textInput({ value: gn(name, 'time', '03:00'), width: 120 });
 
-			return kit.card({ title: title, desc: desc }, [
+			var daySel = kit.selectInput({ value: gn(name, 'day', '0') }, WEEK);
+
+			var monthSel = kit.selectInput({ value: gn(name, 'day_month', '1') },
+				Array.apply(null, Array(28)).map(function (_, i) {
+					return [ String(i + 1), (i + 1) + ' 号' ];
+				}));
+
+			var dayField   = kit.field('星期', daySel);
+			var monthField = kit.field('每月几号', monthSel);
+
+			function sync() {
+				dayField.style.display   = (sch.value === 'weekly')  ? '' : 'none';
+				monthField.style.display = (sch.value === 'monthly') ? '' : 'none';
+			}
+			sch.addEventListener('change', sync);
+			sync();
+
+			var node = kit.card({ title: title, desc: desc }, [
 				kit.field('启用', E('label', { 'style': 'display:inline-flex;gap:6px;align-items:center;font-size:13px' },
 					[ en, '按下面的时间自动跑' ])),
 				kit.field('频率', sch),
-				kit.field('时间', time, '24 小时制，例如 03:00'),
-				E('div', { 'style': 'display:none' }, [
-					E('span', { 'data-name': name })
-				])
+				dayField,
+				monthField,
+				kit.field('时间', time, '24 小时制，例如 03:00')
 			]);
+
+			return {
+				node: node,
+				collect: function () {
+					var t = time.value.trim();
+					if (en.checked && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(t))
+						throw new Error(title + '：时间要写成 03:00 这种格式');
+
+					return [
+						[ name, 'enabled', en.checked ? '1' : '0' ],
+						[ name, 'schedule', sch.value ],
+						[ name, 'time', t || '03:00' ],
+						[ name, 'day', daySel.value ],
+						[ name, 'day_month', monthSel.value ]
+					];
+				}
+			};
 		}
+
+		var light = cronSection('light_backup', '轻量备份定时',
+			'只备份 /etc 下的配置，几十 KB，适合每天跑。');
+		var full = cronSection('full_backup', '全量备份定时',
+			'额外打包已安装插件的安装包，体积大，建议每周一次。');
 
 		function saveAll() {
 			var fields = [
@@ -82,7 +125,16 @@ return view.extend({
 			if (!fields[0][2]) throw new Error('服务器地址不能为空');
 			if (!fields[2][2]) fields[2][2] = 'OpenWrt_Backup';
 
-			fields.forEach(function (f) { uci.set(PKG, f[0], f[1], f[2]); });
+			[ maxRemote, maxLocal ].forEach(function (el, i) {
+				if (!/^\d+$/.test(el.value.trim()) || +el.value.trim() < 1)
+					throw new Error((i ? '本地' : '云端') + '保留份数要填正整数');
+			});
+
+			var all = fields
+				.concat(light.collect())
+				.concat(full.collect());
+
+			all.forEach(function (f) { uci.set(PKG, f[0], f[1], f[2]); });
 
 			/* 密码单独处理：只有填了才覆盖，空着表示保持原值 */
 			if (pass.value) {
@@ -111,14 +163,13 @@ return view.extend({
 				kit.field('本地副本', keepLocal, '本地副本放在 /etc/jianguoyun-backup/local')
 			]),
 
-			cronSection('light_backup', '轻量备份定时',
-				'只备份 /etc 下的配置，几十 KB，适合每天跑。'),
-
-			cronSection('full_backup', '全量备份定时',
-				'额外打包已安装插件的安装包，体积大，建议每周一次。'),
+			light.node,
+			full.node,
 
 			kit.card({ title: '保存' }, [
-				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [
+				kit.note('设置保存后，「写入定时任务」才会把上面的时间同步到 crontab；' +
+				         '只改设置不点它，定时不会变。', 'info'),
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:10px' }, [
 					kit.btn({
 						label: '保存设置', tone: 'apply', busyText: '保存中…',
 						run: function () {
