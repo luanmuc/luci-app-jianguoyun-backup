@@ -51,6 +51,9 @@
 				],
 				"/var/log/jianguoyun-backup-audit.log": [
 					"write"
+				],
+				"/usr/bin/jianguoyun-update.sh": [
+					"exec"
 				]
 			}
 		}

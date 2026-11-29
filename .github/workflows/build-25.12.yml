@@ -32,6 +32,7 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - 'docs/**'
+      - 'dist/**'
     tags:
       - 'v*'  # 打 tag 时触发 Release
 
@@ -47,6 +48,8 @@ jobs:
   build:
     name: Build APK for OpenWrt 25.12
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     
     steps:
       - name: Checkout
@@ -406,6 +409,47 @@ jobs:
           path: output/*.${{ env.PKG_FORMAT }}
           if-no-files-found: error
           retention-days: 90
+
+      - name: 发布到 dist（在线更新源）
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -e
+          FMT="${{ env.PKG_FORMAT }}"
+          F=$(ls output/*.${FMT} 2>/dev/null | head -1)
+          [ -n "$F" ] || { echo "没有找到产物"; exit 1; }
+          NAME=$(basename "$F")
+          SHA=$(sha256sum "$F" | awk '{print $1}')
+          SIZE=$(stat -c%s "$F")
+          if [ -f "dist/manifest-${FMT}.json" ] && grep -q "\"sha256\": \"$SHA\"" "dist/manifest-${FMT}.json"; then
+            echo "dist 已经是最新（sha256 相同），跳过"
+            exit 0
+          fi
+          VER=$(grep '^PKG_VERSION:=' Makefile | head -1 | cut -d= -f2 | tr -d ' ')
+          REL=$(grep '^PKG_RELEASE:=' Makefile | head -1 | cut -d= -f2 | tr -d ' ')
+          VER="${VER}-r${REL:-1}"
+          mkdir -p dist
+          cp "$F" "dist/$NAME"
+          cat > "dist/manifest-${FMT}.json" <<EOF
+          {
+            "name": "${{ env.PLUGIN_NAME }}",
+            "version": "$VER",
+            "file": "$NAME",
+            "sha256": "$SHA",
+            "size": $SIZE,
+            "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dist
+          if git diff --cached --quiet; then echo "dist 无变化，跳过提交"; exit 0; fi
+          git commit -m "release: ${VER} (${FMT})"
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin main >/dev/null 2>&1 || true
+            if git push origin HEAD:main; then echo "dist 已推送"; break; fi
+            echo "第 $i 次推送失败，6 秒后重试"; sleep 6
+          done
+          curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/dist/manifest-${FMT}.json" >/dev/null || true
       
       - name: Show download info
         run: |

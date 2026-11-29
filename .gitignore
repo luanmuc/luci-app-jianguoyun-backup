@@ -31,3 +31,11 @@ logs/
 *.ipk
 output/
 artifacts/
+
+# root/usr/bin 是插件自带的脚本目录，不能被上面的 bin/ 规则误伤
+!root/usr/bin/
+
+# 在线更新源：dist 下放的是发布用的包，必须能进仓库
+!dist/
+!dist/*.ipk
+!dist/*.apk

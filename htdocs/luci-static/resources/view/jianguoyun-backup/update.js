@@ -1,0 +1,134 @@
+'use strict';
+'require view';
+'require jianguoyun.kit as kit';
+'require fs';
+
+function run(args) {
+	return fs.exec('/usr/bin/jianguoyun-update.sh', args || []).then(function (res) {
+		if (res.code !== 0) {
+			var msg = ((res.stdout || '') + (res.stderr || '')).trim();
+			throw new Error(msg || ('命令执行失败，退出码 ' + res.code));
+		}
+		return ((res.stdout || '') + (res.stderr || '')).trim();
+	});
+}
+
+return view.extend({
+	load: function () {
+		return run([ 'status' ]).then(kit.parseKV).catch(function () { return {}; });
+	},
+
+	render: function (st) {
+		var state = {
+			installed: st.installed || '未知',
+			pkgfmt: st.pkgfmt || '—',
+			file: '',
+			sha256: '',
+			size: '',
+			base: '',
+			update: ''
+		};
+
+		var resultBox = E('div', { 'style': 'margin-top:12px' });
+
+		function line(k, v) {
+			return E('div', { 'style': 'margin:2px 0' }, [
+				E('span', { 'style': 'opacity:.7' }, [ k + '：' ]),
+				E('span', {}, [ v ])
+			]);
+		}
+
+		function showCheck(out) {
+			var kv = kit.parseKV(out);
+			state.file = kv.file || '';
+			state.sha256 = kv.sha256 || '';
+			state.size = kv.size || '';
+			state.base = kv.base || '';
+			state.update = kv.update || 'no';
+
+			resultBox.innerHTML = '';
+			resultBox.appendChild(line('最新版本', kv.latest || '—'));
+			resultBox.appendChild(line('当前版本', state.installed));
+			resultBox.appendChild(line('包格式', state.pkgfmt));
+			resultBox.appendChild(line('更新源', state.base || '—'));
+			if (state.size) resultBox.appendChild(line('包大小', Math.round(parseInt(state.size, 10) / 1024) + ' KB'));
+
+			if (state.update === 'yes') {
+				resultBox.appendChild(kit.note('发现新版本，点「立即更新」下载安装。装完页面会自动刷新。', 'info'));
+				installBtn.disabled = false;
+				installBtn.style.opacity = '';
+			} else {
+				resultBox.appendChild(kit.note('已经是最新版本。', 'ok'));
+				installBtn.disabled = true;
+				installBtn.style.opacity = '.5';
+			}
+		}
+
+		var checkBtn = kit.btn({
+			label: '检查更新',
+			tone: 'action',
+			busyText: '检查中…',
+			run: function () {
+				resultBox.innerHTML = '';
+				resultBox.appendChild(kit.note('正在连接更新源…', 'muted'));
+				return run([ 'check' ]);
+			},
+			done: showCheck
+		});
+
+		var installBtn = kit.btn({
+			label: '立即更新',
+			tone: 'apply',
+			busyText: '下载安装中…',
+			confirm: '确认更新到最新版本？安装过程中 LuCI 会短暂不可用。',
+			run: function () {
+				if (!state.file) return Promise.reject(new Error('还没检查更新'));
+				resultBox.innerHTML = '';
+				resultBox.appendChild(kit.note('正在下载并校验…', 'muted'));
+				return run([ 'install', state.file, state.sha256, state.size || '0' ]);
+			},
+			done: function (out) {
+				var kv = kit.parseKV(out);
+				kit.notify('ok', '更新完成：' + (kv.installed_now || '已安装'));
+				kit.reload(1600);
+			}
+		});
+		installBtn.disabled = true;
+		installBtn.style.opacity = '.5';
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, [ '插件更新' ]),
+
+			kit.card({ title: '当前状态' }, [
+				kit.kv([
+					[ '插件版本', state.installed ],
+					[ '包格式', state.pkgfmt ],
+					[ '仓库', E('a', {
+						'href': 'https://github.com/luanmuc/luci-app-jianguoyun-backup',
+						'target': '_blank', 'rel': 'noopener'
+					}, [ 'luanmuc/luci-app-jianguoyun-backup' ]) ]
+				])
+			]),
+
+			kit.card({
+				title: '在线更新',
+				desc: '从 jsDelivr 的 CDN 通道取最新包，下载后先做 sha256 校验再安装。' +
+				      '三个域名都连不上时会自动退到 gh-proxy 反代；全都不通只影响本页，不影响备份功能。'
+			}, [
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [ checkBtn, installBtn ]),
+				resultBox
+			]),
+
+			kit.card({
+				title: '说明',
+				desc: '更新只替换插件自己的文件，/etc/config/jianguoyun-backup 里的 WebDAV 帐号和备份计划不动。'
+			}, [
+				kit.note('刷固件（sysupgrade）会重建 overlay，手动装过的插件会丢，需要重装或在固件里预装。', 'warn')
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
+});

@@ -16,6 +16,10 @@
   - 恢复前自动快照到 `/etc/jianguoyun-backup/snapshots`
 - **日志**
   - 运行日志（过程）与审计日志（每次操作一行结论）
+- **插件更新**
+  - 走 jsDelivr 的 CDN 通道（gcore / fastly / cdn 三个域名轮询，兜底 gh-proxy），
+    下载后强制 sha256 校验再安装，只换插件文件，WebDAV 帐号和备份计划都不动
+  - 想换源可以设 `UPDATE_BASE` 指向自己的反代
 
 ## 目录结构
 

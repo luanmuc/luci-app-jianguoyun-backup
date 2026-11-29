@@ -62,5 +62,18 @@
 				"luci-app-jianguoyun-backup"
 			]
 		}
+	},
+	"admin/system/jianguoyun-backup/update": {
+		"title": "插件更新",
+		"order": 5,
+		"action": {
+			"type": "view",
+			"path": "jianguoyun-backup/update"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-jianguoyun-backup"
+			]
+		}
 	}
 }
