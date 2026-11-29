@@ -400,16 +400,19 @@ jobs:
           FMT="${{ env.PKG_FORMAT }}"
           F=$(ls output/*.${FMT} 2>/dev/null | head -1)
           [ -n "$F" ] || { echo "没有找到产物"; exit 1; }
-          NAME=$(basename "$F")
           SHA=$(sha256sum "$F" | awk '{print $1}')
           SIZE=$(stat -c%s "$F")
-          if [ -f "dist/manifest-${FMT}.json" ] && grep -q "\"sha256\": \"$SHA\"" "dist/manifest-${FMT}.json"; then
-            echo "dist 已经是最新（sha256 相同），跳过"
-            exit 0
-          fi
           VER=$(grep '^PKG_VERSION:=' Makefile | head -1 | cut -d= -f2 | tr -d ' ')
           REL=$(grep '^PKG_RELEASE:=' Makefile | head -1 | cut -d= -f2 | tr -d ' ')
           VER="${VER}-r${REL:-1}"
+          # 文件名带版本号，jsDelivr 上每个版本都是新路径，不会被旧缓存命中
+          NAME="${{ env.PLUGIN_NAME }}-${VER}.${FMT}"
+          if [ -f "dist/manifest-${FMT}.json" ] &&
+             grep -q "\"file\": \"$NAME\"" "dist/manifest-${FMT}.json" &&
+             grep -q "\"sha256\": \"$SHA\"" "dist/manifest-${FMT}.json"; then
+            echo "dist 已经是最新（文件名与 sha256 都相同），跳过"
+            exit 0
+          fi
           mkdir -p dist
           cp "$F" "dist/$NAME"
           cat > "dist/manifest-${FMT}.json" <<EOF
