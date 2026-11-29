@@ -18,8 +18,6 @@ PKG_VERSION:=2.0.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-3.0
 
-include $(TOPDIR)/feeds/luci/luci.mk
-
 # luci.mk 会把 htdocs/ root/ po/ 自动装到对应位置，
 # 只剩 postinst / prerm 需要单独声明。
 
@@ -55,4 +53,6 @@ fi
 exit 0
 endef
 
-$(eval $(call BuildPackage,luci-app-jianguoyun-backup))
+include $(TOPDIR)/feeds/luci/luci.mk
+
+# luci.mk 末尾自己会调 BuildPackage，这里不要再调一次

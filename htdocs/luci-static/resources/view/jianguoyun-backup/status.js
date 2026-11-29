@@ -1,68 +1,54 @@
 'use strict';
 'require view';
-'require fs';
-'require ui';
+'require jianguoyun.kit as kit';
 'require poll';
 
-function cmd(args) {
-	return fs.exec('/usr/bin/jianguoyun-backup.sh', args).then(function (res) {
-		return { code: res.code, out: ((res.stdout || '') + (res.stderr || '')).trim() };
-	});
-}
+var STATE = { label: '空闲', tone: 'muted' };
+var TEXT = {
+	idle:       [ '空闲', 'muted' ],
+	preparing:  [ '准备中', 'info' ],
+	backing_up: [ '备份中', 'info' ],
+	uploading:  [ '上传中', 'info' ],
+	success:    [ '完成', 'ok' ],
+	failed:     [ '失败', 'err' ],
+	restoring:  [ '恢复中', 'warn' ]
+};
 
 function getStatus() {
-	return cmd([ 'status' ]).then(function (r) {
-		var o = {};
-		(r.out || '').split(/\r?\n/).forEach(function (l) {
-			var i = l.indexOf('=');
-			if (i > 0) o[l.slice(0, i)] = l.slice(i + 1);
-		});
-		return o;
-	});
+	return kit.exec([ 'status' ]).then(kit.parseKV);
 }
 
 return view.extend({
-	load: function () { return getStatus(); },
+	load: function () {
+		return Promise.all([
+			getStatus(),
+			kit.exec([ 'audit_log' ]).catch(function () { return ''; })
+		]);
+	},
 
-	render: function (init) {
-		var self = this;
-		var state = init;
-		var box = E('div', { 'class': 'cbi-section' });
+	render: function (data) {
+		var st = data[0] || {};
+		var audit = data[1] || '';
+
+		var box = E('div', {});
+		var state = st;
 
 		function draw() {
-			var s = state || {};
-			var busy = (s.status && s.status !== 'idle');
+			var m = TEXT[(state.status || 'idle')] || [ state.status || '未知', 'muted' ];
+			var pct = parseInt(state.progress || '0', 10) || 0;
+			var running = state.status && state.status !== 'idle' && state.status !== 'success'
+			              && state.status !== 'failed';
 
 			box.innerHTML = '';
-			box.appendChild(E('h3', {}, [ _('当前状态') ]));
-			box.appendChild(E('table', { 'class': 'table' }, [
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td', 'width': '25%' }, [ _('状态') ]),
-					E('td', { 'class': 'td' }, [
-						E('span', { 'style': 'font-weight:bold;color:' + (busy ? '#1565c0' : '#616161') }, [
-							s.status || 'idle'
-						])
-					])
-				]),
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td' }, [ _('进度') ]),
-					E('td', { 'class': 'td' }, [ (s.progress || '0') + '%' ])
-				]),
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td' }, [ _('说明') ]),
-					E('td', { 'class': 'td' }, [ s.message || '—' ])
-				]),
-				E('tr', { 'class': 'tr' }, [
-					E('td', { 'class': 'td' }, [ _('更新时间') ]),
-					E('td', { 'class': 'td' }, [ s.timestamp || '—' ])
-				])
+			box.appendChild(kit.kv([
+				[ '状态', kit.badge(m[0], m[1]) ],
+				[ '进度', pct + '%' ],
+				[ '说明', state.message || '—' ],
+				[ '更新时间', state.timestamp || '—' ]
 			]));
 
-			if (s.progress && !isNaN(parseInt(s.progress, 10))) {
-				var p = Math.max(0, Math.min(100, parseInt(s.progress, 10)));
-				box.appendChild(E('div', { 'style': 'margin-top:10px;background:#e0e0e0;border-radius:4px;height:12px;overflow:hidden' }, [
-					E('div', { 'style': 'width:' + p + '%;height:100%;background:#1565c0' }, [])
-				]));
+			if (running || pct > 0) {
+				box.appendChild(E('div', { 'style': 'margin-top:10px' }, [ kit.bar(pct) ]));
 			}
 		}
 
@@ -70,58 +56,50 @@ return view.extend({
 			return getStatus().then(function (s) { state = s; draw(); });
 		}
 
-		function start(kind, label) {
-			return cmd([ kind === 'light' ? 'light_backup' : 'full_backup' ]).then(function () {
-				ui.addNotification(null, E('p', {}, [
-					label, _(' 已在后台开始，进度会在这页自动刷新。')
-				]), 'info');
+		draw();
+		poll.add(refresh, 5);
+
+		function backup(kind) {
+			return kit.exec([ kind ]).then(function () {
+				kit.notify('info', '已在后台开始，进度会自动刷新');
 				setTimeout(refresh, 1500);
 			});
 		}
 
-		poll.add(refresh, 5);
-		draw();
-
-		setTimeout(function () {
-			cmd([ 'audit_log' ]).then(function (r) {
-				var el = document.getElementById('audit-tail');
-				if (!el) return;
-				var lines = (r.out || '').split(/\r?\n/).filter(Boolean);
-				el.textContent = lines.slice(-20).join('\n') || _('暂无记录');
-			});
-		}, 300);
+		var auditLines = (audit || '').split(/\r?\n/).filter(Boolean);
 
 		return E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, [ _('备份') ]),
-			box,
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('手动备份') ]),
-				E('p', { 'class': 'cbi-map-descr' }, [
-					_('轻量备份包含 /etc/config、/etc/passwd 这类配置；' +
-					  '全量备份额外包含已安装插件的二进制，恢复时可以不联网直接装回。')
-				]),
-				E('div', { 'class': 'cbi-page-actions' }, [
-					E('button', {
-						'class': 'cbi-button cbi-button-apply',
-						'click': ui.createHandlerFn(self, function () { return start('light', _('轻量备份')); })
-					}, [ _('轻量备份') ]),
-					' ',
-					E('button', {
-						'class': 'cbi-button cbi-button-action',
-						'click': ui.createHandlerFn(self, function () {
-							if (!confirm(_('全量备份要打包所有插件二进制，体积可能上百 MB，耗时较长。继续？')))
-								return;
-							return start('full', _('全量备份'));
-						})
-					}, [ _('全量备份') ])
+			E('h2', {}, [ '备份' ]),
+
+			kit.card({ title: '当前状态' }, [ box ]),
+
+			kit.card({
+				title: '手动备份',
+				desc: '轻量备份只有配置，几十 KB；全量备份会把插件安装包也打进去，可能上百 MB。'
+			}, [
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [
+					kit.btn({
+						label: '轻量备份', tone: 'apply', busyText: '已下发…',
+						run: function () { return backup('light_backup'); }
+					}),
+					kit.btn({
+						label: '全量备份', tone: 'action', busyText: '已下发…',
+						confirm: '全量备份要打包所有插件，体积大、耗时长。继续？',
+						run: function () { return backup('full_backup'); }
+					})
 				])
 			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('审计日志（最近 20 条）') ]),
-				E('pre', {
-					'id': 'audit-tail',
-					'style': 'max-height:240px;overflow:auto;font-size:12px;background:#fafafa;padding:8px'
-				}, [ _('加载中…') ])
+
+			kit.card({
+				title: '最近操作',
+				desc: '完整的运行日志在「日志」页。'
+			}, [
+				auditLines.length
+					? E('pre', {
+						'style': 'margin:0;max-height:220px;overflow:auto;font-size:12px;white-space:pre-wrap;' +
+						         'background:rgba(0,0,0,.04);padding:10px;border-radius:6px'
+					}, [ auditLines.slice(-20).join('\n') ])
+					: kit.empty('还没有操作记录')
 			])
 		]);
 	},

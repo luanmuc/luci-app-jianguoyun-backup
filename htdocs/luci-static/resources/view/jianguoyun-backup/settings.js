@@ -1,21 +1,18 @@
 'use strict';
 'require view';
-'require form';
-'require fs';
-'require ui';
 'require uci';
+'require jianguoyun.kit as kit';
 
-/*
- * 密码在 UCI 里存的是 {v2}<base64>，算法和后端 shell 完全一致：
- * 每个字符 ascii+47，超过 126 就减 94 绕回可打印区，然后整串 base64。
- * 这是混淆不是加密，后端 decrypt_password 也只做反算。
- */
+var PKG = 'jianguoyun-backup';
 var OFFSET = 47;
 var PREFIX = '{v2}';
 
+/*
+ * 密码在 UCI 里存 {v2}<base64>：每个字符 +47，超过 126 就减 94 绕回可打印区。
+ * 和后端 decrypt_password 完全一致，只是让配置文件里不是明文，不是加密。
+ */
 function obfuscate(plain) {
 	if (!plain) return '';
-
 	var buf = '';
 	for (var i = 0; i < plain.length; i++) {
 		var a = plain.charCodeAt(i) + OFFSET;
@@ -27,120 +24,130 @@ function obfuscate(plain) {
 
 return view.extend({
 	load: function () {
-		return uci.load('jianguoyun-backup');
+		return uci.load(PKG);
 	},
 
 	render: function () {
-		var hasPass = !!uci.get('jianguoyun-backup', 'global', 'password');
-		var m, s, o;
-
-		m = new form.Map('jianguoyun-backup', _('坚果云备份'),
-			_('把系统配置和插件备份到坚果云 WebDAV。密码只用于 WebDAV 认证，不会被上传到别处。'));
-
-		/* ---------- 连接 ---------- */
-		s = m.section(form.NamedSection, 'global', 'global', _('WebDAV 连接'));
-		s.anonymous = true;
-
-		o = s.option(form.Value, 'webdav_url', _('服务器地址'));
-		o.default = 'https://dav.jianguoyun.com/dav/';
-		o.rmempty = false;
-		o.placeholder = 'https://dav.jianguoyun.com/dav/';
-
-		o = s.option(form.Value, 'username', _('账号'));
-		o.rmempty = true;
-
-		o = s.option(form.Value, 'password', _('应用密码'));
-		o.password = true;
-		o.rmempty = true;
-		o.placeholder = hasPass ? _('已设置，留空则不修改') : _('坚果云「安全选项」里生成的应用密码');
-		o.write = function (section_id, value) {
-			if (!value) return;
-			this.map.data.set('jianguoyun-backup', section_id, 'password', obfuscate(value));
-		};
-		/* 留空 = 保持原密码。不覆盖 remove 的话，rmempty 会把已有密码直接删掉。 */
-		o.remove = function () {};
-
-		o = s.option(form.Value, 'remote_root', _('远程目录'));
-		o.default = 'OpenWrt_Backup';
-		o.rmempty = true;
-
-		/* ---------- 保留策略 ---------- */
-		s = m.section(form.NamedSection, 'global', 'global', _('保留策略'));
-		s.anonymous = true;
-
-		o = s.option(form.Value, 'max_remote_backups', _('云端最多保留'));
-		o.datatype = 'uinteger';
-		o.default = '10';
-
-		o = s.option(form.Value, 'max_local_backups', _('本地最多保留'));
-		o.datatype = 'uinteger';
-		o.default = '5';
-
-		o = s.option(form.ListValue, 'keep_local_backup', _('保留本地副本'));
-		o.value('0', _('不保留（只传云端）'));
-		o.value('1', _('保留'));
-		o.default = '0';
-
-		/* ---------- 定时 ---------- */
-		function cronSection(name, title, defSchedule, defTime) {
-			var sec = m.section(form.NamedSection, name, name, title);
-			sec.anonymous = true;
-
-			var en = sec.option(form.Flag, 'enabled', _('启用'));
-			en.default = '0';
-			en.rmempty = true;
-
-			var sch = sec.option(form.ListValue, 'schedule', _('频率'));
-			sch.value('daily', _('每天'));
-			sch.value('weekly', _('每周'));
-			sch.value('monthly', _('每月'));
-			sch.default = defSchedule;
-
-			var tm = sec.option(form.Value, 'time', _('时间'));
-			tm.default = defTime;
-			tm.placeholder = '03:00';
-			tm.rmempty = false;
-			tm.validate = function (section_id, value) {
-				return /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? true : _('格式应为 HH:MM');
-			};
-
-			return sec;
+		function g(k, d) {
+			var v = uci.get(PKG, 'global', k);
+			return (v == null || v === '') ? (d || '') : v;
+		}
+		function gn(sec, k, d) {
+			var v = uci.get(PKG, sec, k);
+			return (v == null || v === '') ? (d || '') : v;
 		}
 
-		cronSection('light_backup', _('轻量备份（系统配置 + 插件配置）'), 'daily', '03:00');
-		cronSection('full_backup', _('全量备份（含插件二进制）'), 'weekly', '04:00');
+		var hasPass = !!uci.get(PKG, 'global', 'password');
 
-		/* ---------- 操作 ---------- */
-		s = m.section(form.NamedSection, 'global', 'global', _('测试与生效'));
-		s.anonymous = true;
+		var url   = kit.textInput({ value: g('webdav_url', 'https://dav.jianguoyun.com/dav/') });
+		var user  = kit.textInput({ value: g('username') });
+		var pass  = kit.textInput({ password: true,
+		                            placeholder: hasPass ? '已设置，留空则不修改' : '坚果云「安全选项」里生成的应用密码' });
+		var root  = kit.textInput({ value: g('remote_root', 'OpenWrt_Backup') });
 
-		o = s.option(form.Button, '_test', _('测试连接'));
-		o.inputstyle = 'action';
-		o.inputtitle = _('测试');
-		o.onclick = function () {
-			return fs.exec('/usr/bin/jianguoyun-backup.sh', [ 'test' ]).then(function (res) {
-				var txt = ((res.stdout || '') + (res.stderr || '')).trim();
-				ui.showModal(_('连接测试'), [
-					E('pre', { 'style': 'max-height:50vh;overflow:auto;font-size:12px' }, [ txt || _('无输出') ]),
-					E('div', { 'class': 'right' }, [
-						E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('关闭') ])
-					])
-				]);
-			});
-		};
+		var maxRemote = kit.textInput({ value: g('max_remote_backups', '10'), width: 120 });
+		var maxLocal  = kit.textInput({ value: g('max_local_backups', '5'), width: 120 });
+		var keepLocal = kit.selectInput({ value: g('keep_local_backup', '0') },
+			[ [ '0', '不保留，只传云端' ], [ '1', '本地也留一份' ] ]);
 
-		o = s.option(form.Button, '_cron', _('写入 cron'));
-		o.inputstyle = 'apply';
-		o.inputtitle = _('应用定时任务');
-		o.onclick = function () {
-			return fs.exec('/usr/bin/jianguoyun-backup.sh', [ 'setup_cron' ]).then(function (res) {
-				var ok = res.code === 0;
-				ui.addNotification(null, E('p', {}, [
-					ok ? _('定时任务已更新') : (((res.stderr || '') + (res.stdout || '')).trim() || _('写入失败'))
-				]), ok ? 'info' : 'danger');
-			});
-		};
+		function cronSection(name, title, desc) {
+			var en = E('input', { 'type': 'checkbox' });
+			if (gn(name, 'enabled', '0') === '1') en.checked = true;
 
-		return m.render();
-	}
+			var sch = kit.selectInput({ value: gn(name, 'schedule', 'daily') },
+				[ [ 'daily', '每天' ], [ 'weekly', '每周' ], [ 'monthly', '每月' ] ]);
+			var time = kit.textInput({ value: gn(name, 'time', '03:00'), width: 120 });
+
+			return kit.card({ title: title, desc: desc }, [
+				kit.field('启用', E('label', { 'style': 'display:inline-flex;gap:6px;align-items:center;font-size:13px' },
+					[ en, '按下面的时间自动跑' ])),
+				kit.field('频率', sch),
+				kit.field('时间', time, '24 小时制，例如 03:00'),
+				E('div', { 'style': 'display:none' }, [
+					E('span', { 'data-name': name })
+				])
+			]);
+		}
+
+		function saveAll() {
+			var fields = [
+				[ 'global', 'webdav_url', url.value.trim() ],
+				[ 'global', 'username', user.value.trim() ],
+				[ 'global', 'remote_root', root.value.trim() ],
+				[ 'global', 'max_remote_backups', maxRemote.value.trim() ],
+				[ 'global', 'max_local_backups', maxLocal.value.trim() ],
+				[ 'global', 'keep_local_backup', keepLocal.value ]
+			];
+
+			if (!fields[0][2]) throw new Error('服务器地址不能为空');
+			if (!fields[2][2]) fields[2][2] = 'OpenWrt_Backup';
+
+			fields.forEach(function (f) { uci.set(PKG, f[0], f[1], f[2]); });
+
+			/* 密码单独处理：只有填了才覆盖，空着表示保持原值 */
+			if (pass.value) {
+				uci.set(PKG, 'global', 'password', obfuscate(pass.value));
+			}
+
+			return uci.save().then(function () { return uci.commit(PKG); });
+		}
+
+		return E('div', { 'class': 'cbi-map' }, [
+			E('h2', {}, [ '坚果云备份' ]),
+
+			kit.card({
+				title: 'WebDAV 连接',
+				desc: '坚果云网页版「账户信息 → 安全选项 → 添加应用」生成的就是这里的密码，不是你登录密码。'
+			}, [
+				kit.field('服务器地址', url),
+				kit.field('账号', user, '通常是邮箱'),
+				kit.field('应用密码', pass),
+				kit.field('远程目录', root, '会在坚果云里建这个目录，下面分 light/ 和 full/')
+			]),
+
+			kit.card({ title: '保留策略' }, [
+				kit.field('云端最多保留', maxRemote, '超出后自动删最旧的'),
+				kit.field('本地最多保留', maxLocal),
+				kit.field('本地副本', keepLocal, '本地副本放在 /etc/jianguoyun-backup/local')
+			]),
+
+			cronSection('light_backup', '轻量备份定时',
+				'只备份 /etc 下的配置，几十 KB，适合每天跑。'),
+
+			cronSection('full_backup', '全量备份定时',
+				'额外打包已安装插件的安装包，体积大，建议每周一次。'),
+
+			kit.card({ title: '保存' }, [
+				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [
+					kit.btn({
+						label: '保存设置', tone: 'apply', busyText: '保存中…',
+						run: function () {
+							return saveAll().then(function () {
+								kit.notify('ok', '设置已保存');
+							});
+						}
+					}),
+					kit.btn({
+						label: '测试连接', tone: 'action', busyText: '测试中…',
+						done: function (out) { kit.showText('连接测试', out); },
+						run: function () { return kit.exec([ 'test' ]); }
+					}),
+					kit.btn({
+						label: '写入定时任务', tone: 'action', busyText: '写入中…',
+						desc: '保存后点一次，把上面两个定时写进 crontab',
+						run: function () {
+							return kit.exec([ 'setup_cron' ]).then(function (out) {
+								kit.notify('ok', '定时任务已更新');
+								return out;
+							});
+						}
+					})
+				])
+			])
+		]);
+	},
+
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null
 });

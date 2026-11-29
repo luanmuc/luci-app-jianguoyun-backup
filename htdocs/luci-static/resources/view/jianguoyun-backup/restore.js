@@ -1,150 +1,124 @@
 'use strict';
 'require view';
-'require fs';
+'require jianguoyun.kit as kit';
 'require ui';
 
-var BIN = '/usr/bin/jianguoyun-backup.sh';
-
-function run(args) {
-	return fs.exec(BIN, args).then(function (res) {
-		return { code: res.code, out: ((res.stdout || '') + (res.stderr || '')).trim() };
-	});
-}
-
 /*
- * `list` 输出分两段：
+ * `list` 的输出是两段，每段一个表头 + 文件名列表：
  *   === 轻量备份 ===
- *   <文件名>  <大小>  <时间>
+ *   OpenWrt_light_20261130.tar.gz
  *   === 全量备份 ===
  */
-function parseList(text) {
-	var cur = null;
-	var out = { light: [], full: [] };
+function parse(text) {
+	var cur = null, out = { light: [], full: [] };
 
-	(text || '').split(/\r?\n/).forEach(function (line) {
-		var t = line.trim();
+	(text || '').split(/\r?\n/).forEach(function (raw) {
+		var t = raw.trim();
 		if (!t) return;
-
 		if (/^===\s*轻量备份/.test(t)) { cur = 'light'; return; }
 		if (/^===\s*全量备份/.test(t)) { cur = 'full'; return; }
-
 		if (!cur) return;
 		if (/^无法获取/.test(t)) return;
-
-		/* 跳过 webdav_list 的表头行 */
-		if (/^(文件名|Name|total|总计)/i.test(t)) return;
-
-		/* webdav_list 只回文件名，一行一个，没有大小和时间 */
-		out[cur].push({ name: t });
+		if (/\s/.test(t)) return;          /* 任何带空格的都不是文件名 */
+		out[cur].push(t);
 	});
 
 	return out;
 }
 
+var MODE = [
+	[ 'system_only', '只恢复系统配置（推荐）', '把 /etc 下的配置盖回去，最快最稳' ],
+	[ 'system_plugins', '配置 + 插件（联网安装）', '恢复配置后按包名重新 opkg/apk 安装' ],
+	[ 'full_offline', '完整离线恢复', '用备份里的安装包装回插件，不需要联网' ]
+];
+
 return view.extend({
 	load: function () {
-		return run([ 'list' ]).then(function (r) { return parseList(r.out); });
+		return kit.exec([ 'list' ]).then(parse).catch(function () {
+			return { light: [], full: [] };
+		});
 	},
 
 	render: function (lists) {
 		var self = this;
-		var light = lists.light || [];
-		var full = lists.full || [];
 
-		function table(rows, type) {
-			if (!rows.length)
-				return E('p', {}, [ _('没有找到备份文件。') ]);
+		function table(type, files, title) {
+			if (!files.length)
+				return kit.card({ title: title }, [ kit.empty('云端没有找到这类备份') ]);
 
-			return E('table', { 'class': 'table cbi-section-table' }, [
-				E('tr', { 'class': 'tr table-titles' }, [
-					E('th', { 'class': 'th' }, [ _('文件') ]),
-					E('th', { 'class': 'th' }, [ _('操作') ])
-				]),
-				rows.map(function (r) {
+			return kit.card({ title: title }, [
+				E('table', { 'class': 'table', 'style': 'margin:0' }, [
+					E('tr', { 'class': 'tr table-titles' }, [
+						E('th', { 'class': 'th' }, [ '文件' ]),
+						E('th', { 'class': 'th', 'style': 'width:180px' }, [ '操作' ])
+					])
+				].concat(files.map(function (f) {
 					return E('tr', { 'class': 'tr' }, [
-						E('td', { 'class': 'td' }, [ E('code', {}, [ r.name ]) ]),
+						E('td', { 'class': 'td' }, [ E('code', { 'style': 'font-size:12px' }, [ f ]) ]),
 						E('td', { 'class': 'td' }, [
 							E('button', {
-								'class': 'cbi-button cbi-button-apply',
-								'click': ui.createHandlerFn(self, function () {
-									return self.openRestore(type, r.name);
-								})
-							}, [ _('恢复…') ]),
-							' ',
-							E('button', {
 								'class': 'cbi-button cbi-button-action',
-								'click': ui.createHandlerFn(self, function () {
-									return run([ 'list_plugins', type, r.name ]).then(function (res) {
-										ui.showModal(_('包内插件 ') + r.name, [
-											E('pre', { 'style': 'max-height:60vh;overflow:auto;font-size:12px' }, [ res.out || _('无内容') ]),
-											E('div', { 'class': 'right' }, [
-												E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('关闭') ])
-											])
-										]);
-									});
-								})
-							}, [ _('看内容') ])
+								'style': 'margin-right:6px',
+								'click': function (ev) { ev.preventDefault(); self.pickPlugin(type, f); }
+							}, [ '看内容' ]),
+							E('button', {
+								'class': 'cbi-button cbi-button-apply',
+								'click': function (ev) { ev.preventDefault(); self.pickMode(type, f); }
+							}, [ '恢复' ])
 						])
 					]);
-				})
+				})))
 			]);
 		}
 
 		return E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, [ _('云端备份') ]),
-			E('div', { 'class': 'cbi-map-descr' }, [
-				_('恢复会覆盖当前配置。系统类恢复完成后通常需要重启，插件二进制恢复需要设备架构一致。')
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('轻量备份') ]),
-				table(light, 'light')
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('全量备份') ]),
-				table(full, 'full')
-			])
+			E('h2', {}, [ '云端恢复' ]),
+
+			kit.note('恢复会覆盖当前配置，恢复前脚本会自动打一份快照到 /etc/jianguoyun-backup/snapshots，' +
+			         '出问题可以用快照回退。', 'warn'),
+
+			table('light', lists.light || [], '轻量备份'),
+			table('full', lists.full || [], '全量备份')
 		]);
 	},
 
-	openRestore: function (type, filename) {
-		var mode = E('select', { 'class': 'cbi-input-select' }, [
-			E('option', { 'value': 'system_only' }, [ _('只恢复系统配置（推荐）') ]),
-			E('option', { 'value': 'system_plugins' }, [ _('系统配置 + 插件（联网装依赖）') ]),
-			E('option', { 'value': 'full_offline' }, [ _('完整离线恢复（含插件二进制）') ])
-		]);
+	pickPlugin: function (type, file) {
+		kit.exec([ 'list_plugins', type, file ]).then(function (out) {
+			kit.showText('包内插件 · ' + file, out);
+		});
+	},
 
-		var self = this;
+	pickMode: function (type, file) {
+		var mode = kit.selectInput({ value: 'system_only' },
+			MODE.map(function (m) { return [ m[0], m[1] ]; }));
 
-		ui.showModal(_('恢复备份'), [
-			E('p', {}, [ E('code', {}, [ filename ]) ]),
-			E('div', { 'class': 'cbi-value' }, [
-				E('label', { 'class': 'cbi-value-title' }, [ _('方式') ]),
-				E('div', { 'class': 'cbi-value-field' }, [ mode ])
+		var hint = E('div', { 'style': 'font-size:12px;opacity:.65;margin-top:6px' },
+			[ MODE[0][2] ]);
+
+		mode.addEventListener('change', function () {
+			MODE.forEach(function (m) {
+				if (m[0] === mode.value) hint.textContent = m[2];
+			});
+		});
+
+		ui.showModal('恢复 ' + file, [
+			E('p', { 'style': 'margin:0 0 12px;font-size:13px;opacity:.8' }, [
+				'文件 ', E('code', {}, [ file ])
 			]),
-			E('p', { 'class': 'cbi-value-description' }, [
-				_('恢复过程中会停止相关服务，请不要关闭页面或断电。')
-			]),
-			E('div', { 'class': 'right' }, [
-				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ _('取消') ]),
+			kit.field('恢复方式', mode),
+			hint,
+			E('div', { 'class': 'right', 'style': 'margin-top:18px' }, [
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ '取消' ]),
 				' ',
-				E('button', {
-					'class': 'cbi-button cbi-button-apply',
-					'click': function () {
-						var m = mode.value;
-						return run([ 'restore', type, filename, m ]).then(function (res) {
+				kit.btn({
+					label: '开始恢复', tone: 'apply', busyText: '恢复中，别断电…',
+					run: function () {
+						return kit.exec([ 'restore', type, file, mode.value ]).then(function (out) {
 							ui.hideModal();
-							ui.showModal(_('恢复结果'), [
-								E('pre', { 'style': 'max-height:60vh;overflow:auto;font-size:12px' }, [ res.out || _('无输出') ]),
-								E('div', { 'class': 'right' }, [
-									E('button', {
-										'class': 'btn',
-										'click': function () { ui.hideModal(); location.reload(); }
-									}, [ _('关闭') ])
-								])
-							]);
+							kit.showText('恢复结果', out);
 						});
 					}
-				}, [ _('开始恢复') ])
+				})
 			])
 		]);
 	},

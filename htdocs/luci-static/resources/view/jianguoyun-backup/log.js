@@ -1,65 +1,52 @@
 'use strict';
 'require view';
-'require fs';
-'require ui';
-
-var BIN = '/usr/bin/jianguoyun-backup.sh';
-
-function run(args) {
-	return fs.exec(BIN, args).then(function (res) {
-		return { code: res.code, out: ((res.stdout || '') + (res.stderr || '')).trim() };
-	});
-}
+'require jianguoyun.kit as kit';
 
 return view.extend({
 	load: function () {
-		return Promise.all([ run([ 'log' ]), run([ 'audit_log' ]) ]);
+		return Promise.all([
+			kit.exec([ 'log' ]).catch(function () { return ''; }),
+			kit.exec([ 'audit_log' ]).catch(function () { return ''; })
+		]);
 	},
 
 	render: function (data) {
-		var self = this;
-		var logText = (data[0] || {}).out || '';
-		var auditText = (data[1] || {}).out || '';
-
-		function pre(text) {
+		function block(text) {
+			if (!text) return kit.empty('暂无内容');
 			return E('pre', {
-				'style': 'max-height:420px;overflow:auto;font-size:12px;background:#fafafa;' +
-				         'padding:8px;border:1px solid #e0e0e0;border-radius:4px;white-space:pre-wrap'
-			}, [ text || _('暂无内容') ]);
+				'style': 'margin:0;max-height:420px;overflow:auto;font-size:12px;white-space:pre-wrap;' +
+				         'background:rgba(0,0,0,.04);padding:10px;border-radius:6px'
+			}, [ text ]);
 		}
 
 		return E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, [ _('日志') ]),
-			E('div', { 'class': 'cbi-page-actions' }, [
-				E('button', {
-					'class': 'cbi-button cbi-button-action',
-					'click': ui.createHandlerFn(self, function () {
-						location.reload();
+			E('h2', {}, [ '日志' ]),
+
+			kit.card({
+				title: '运行日志',
+				desc: '每次备份/恢复的过程记录，超过 1MB 自动截断。',
+				actions: [
+					kit.btn({
+						label: '刷新', tone: 'action', busyText: '刷新中…',
+						run: function () { return Promise.resolve().then(function () { location.reload(); }); }
+					}),
+					kit.btn({
+						label: '清空', tone: 'reset', confirm: '清空运行日志？审计日志不受影响。',
+						busyText: '清空中…',
+						run: function () {
+							return kit.exec([ 'clear_log' ]).then(function () {
+								kit.notify('ok', '已清空');
+								kit.reload();
+							});
+						}
 					})
-				}, [ _('刷新') ]),
-				' ',
-				E('button', {
-					'class': 'cbi-button cbi-button-reset',
-					'click': ui.createHandlerFn(self, function () {
-						if (!confirm(_('清空运行日志？审计日志不受影响。'))) return;
-						return run([ 'clear_log' ]).then(function () {
-							ui.addNotification(null, E('p', {}, [ _('已清空') ]), 'info');
-							setTimeout(function () { location.reload(); }, 800);
-						});
-					})
-				}, [ _('清空运行日志') ])
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('运行日志') ]),
-				pre(logText)
-			]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, [ _('审计日志') ]),
-				E('p', { 'class': 'cbi-map-descr' }, [
-					_('记录每次备份、恢复、连接测试的结果，用于事后核对。')
-				]),
-				pre(auditText)
-			])
+				]
+			}, [ block(data[0]) ]),
+
+			kit.card({
+				title: '审计日志',
+				desc: '每次备份、恢复、连接测试的结果一行，用来事后核对到底哪次成功了。'
+			}, [ block(data[1]) ])
 		]);
 	},
 
