@@ -1,7 +1,12 @@
 #!/bin/sh
 # 坚果云备份插件 - 核心脚本（增强版）
 # 严格模式：遇到错误立即退出，未定义变量报错，管道失败返回非零
-set -euo pipefail
+set -eu
+# pipefail 依赖 busybox 的 ASH_BASH_COMPAT 编译选项，不是所有固件都开。
+# 直接写 set -o pipefail 在没开的设备上会让脚本第一行就退出，所以先探测。
+if (set -o pipefail) 2>/dev/null; then
+    set -o pipefail
+fi
 
 # 仅使用系统自带工具：curl, tar, uci, md5sum, base64
 # 兼容 OpenWrt 24.10/25.12
@@ -32,7 +37,6 @@ MAX_AUDIT_LINES=500
 MAX_IMPORT_SIZE=102400  # 配置导入文件最大 100KB
 # 配置导入最小文件大小（字节）
 MIN_IMPORT_SIZE=10
-LOG_CHECK_INTERVAL=10   # 每写10条日志检查一次轮转
 
 # ==================== 统计变量 ====================
 BACKUP_START_TIME=""
@@ -76,17 +80,13 @@ CURL_RETRY=2
 # 日志轮转检查频率（每写N条日志检查一次）
 LOG_ROTATE_CHECK_INTERVAL=10
 CURL_TIMEOUT=30
+# SSL 校验开关。当前为 -k（跳过证书校验），目的是兼容 CA 证书不全的老固件；
+# 代价是无法防中间人。若设备 ca-bundle 正常，建议改成空字符串。
 CURL_SSL_OPT="-k"
 # 重试间隔（秒）
 CURL_RETRY_DELAY_SHORT=2
 CURL_RETRY_DELAY_NORMAL=3
 CURL_RETRY_DELAY_LONG=5
-# 预估压缩比
-ESTIMATE_COMPRESS_RATIO=2
-# 每个插件预估大小(KB)
-ESTIMATE_PKG_SIZE_KB=80
-# 默认插件数量估算
-ESTIMATE_DEFAULT_PKG_COUNT=100
 
 # ==================== 工具函数 ====================
 
@@ -145,6 +145,9 @@ PASSWORD_OFFSET=47
 PASSWORD_VERSION_PREFIX="{v2}"
 
 # 密码编码（字符偏移 + Base64）
+# 注意：这是可逆的字符位移 + base64，属于混淆，不是加密。
+# 目的是避免密码在 UCI 配置里以明文直接暴露给肉眼，任何人拿到配置
+# 都能还原出原始密码。真正需要保密时应改用 openssl 对称加密。
 encrypt_password() {
     local plain="$1"
     if [ -z "$plain" ]; then

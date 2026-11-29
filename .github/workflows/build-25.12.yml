@@ -141,7 +141,7 @@ jobs:
           
           # 复制插件源码到SDK的package目录
           echo "复制插件源码..."
-          cp -rv Makefile luasrc root ${{ env.SDK_DIR }}/package/${{ env.PLUGIN_NAME }}/
+          cp -rv Makefile htdocs root ${{ env.SDK_DIR }}/package/${{ env.PLUGIN_NAME }}/
           echo "✅ 源码复制完成"
           echo ""
           
@@ -152,7 +152,7 @@ jobs:
           
           # 验证关键文件
           echo "验证关键文件:"
-          for f in Makefile luasrc/controller/jianguoyun-backup.lua root/usr/bin/jianguoyun-backup.sh; do
+          for f in Makefile htdocs/luci-static/resources/view/jianguoyun-backup/status.js root/usr/share/luci/menu.d/jianguoyun-backup.json root/usr/bin/jianguoyun-backup.sh; do
             if [ -f "${{ env.SDK_DIR }}/package/${{ env.PLUGIN_NAME }}/$f" ]; then
               echo "  ✅ $f 存在"
             else

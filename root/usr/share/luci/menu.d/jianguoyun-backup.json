@@ -1,0 +1,66 @@
+{
+	"admin/system/jianguoyun-backup": {
+		"title": "坚果云备份",
+		"order": 90,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-jianguoyun-backup"
+			]
+		}
+	},
+	"admin/system/jianguoyun-backup/settings": {
+		"title": "设置",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "jianguoyun-backup/settings"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-jianguoyun-backup"
+			]
+		}
+	},
+	"admin/system/jianguoyun-backup/status": {
+		"title": "手动备份",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "jianguoyun-backup/status"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-jianguoyun-backup"
+			]
+		}
+	},
+	"admin/system/jianguoyun-backup/restore": {
+		"title": "云端恢复",
+		"order": 3,
+		"action": {
+			"type": "view",
+			"path": "jianguoyun-backup/restore"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-jianguoyun-backup"
+			]
+		}
+	},
+	"admin/system/jianguoyun-backup/log": {
+		"title": "运行日志",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "jianguoyun-backup/log"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-jianguoyun-backup"
+			]
+		}
+	}
+}

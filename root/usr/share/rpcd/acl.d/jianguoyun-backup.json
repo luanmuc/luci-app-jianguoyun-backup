@@ -1,0 +1,61 @@
+{
+	"luci-app-jianguoyun-backup": {
+		"description": "Grant access to Jianguoyun backup",
+		"read": {
+			"uci": [
+				"jianguoyun-backup"
+			],
+			"file": {
+				"/usr/bin/jianguoyun-backup.sh": [
+					"exec"
+				],
+				"/etc/config/jianguoyun-backup": [
+					"read"
+				],
+				"/etc/jianguoyun-backup": [
+					"read"
+				],
+				"/etc/jianguoyun-backup/*": [
+					"read"
+				],
+				"/var/run/jianguoyun-backup.status": [
+					"read"
+				],
+				"/var/log/jianguoyun-backup.log": [
+					"read"
+				],
+				"/var/log/jianguoyun-backup-audit.log": [
+					"read"
+				]
+			}
+		},
+		"write": {
+			"uci": [
+				"jianguoyun-backup"
+			],
+			"file": {
+				"/usr/bin/jianguoyun-backup.sh": [
+					"exec"
+				],
+				"/etc/config/jianguoyun-backup": [
+					"write"
+				],
+				"/etc/jianguoyun-backup": [
+					"write"
+				],
+				"/etc/jianguoyun-backup/*": [
+					"write"
+				],
+				"/var/run/jianguoyun-backup.status": [
+					"write"
+				],
+				"/var/log/jianguoyun-backup.log": [
+					"write"
+				],
+				"/var/log/jianguoyun-backup-audit.log": [
+					"write"
+				]
+			}
+		}
+	}
+}
