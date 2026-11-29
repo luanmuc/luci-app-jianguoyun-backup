@@ -238,9 +238,17 @@ jobs:
           echo "=========================================="
           echo ""
           
-          # 编译插件（详细输出）
-          make package/${{ env.PLUGIN_NAME }}/compile V=s -j$(nproc) 2>&1
-          BUILD_EXIT=$?
+          # 编译插件（详细输出）。下载源码包偶尔超时，失败重试两次。
+          set +e
+          BUILD_EXIT=1
+          for attempt in 1 2 3; do
+            make package/${{ env.PLUGIN_NAME }}/compile V=s -j$(nproc) 2>&1
+            BUILD_EXIT=$?
+            [ $BUILD_EXIT -eq 0 ] && break
+            echo "第 $attempt 次编译失败（rc=$BUILD_EXIT），20 秒后重试"
+            sleep 20
+          done
+          set -e
           
           echo ""
           echo "=========================================="
