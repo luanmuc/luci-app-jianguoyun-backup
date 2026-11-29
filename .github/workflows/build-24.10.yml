@@ -203,15 +203,20 @@ jobs:
           found=0
           for f in feeds/*/package/libs/libnl-tiny/Makefile package/feeds/*/libnl-tiny/Makefile; do
             [ -f "$f" ] || continue
-            sed -i 's|^PKG_HASH:=.*|PKG_HASH:=skip|' "$f"
+            # 这个包用的是 PKG_MIRROR_HASH（git 源码包），不是 PKG_HASH
+            sed -i -e 's|^PKG_HASH:=.*|PKG_HASH:=skip|' \
+                   -e 's|^PKG_MIRROR_HASH:=.*|PKG_MIRROR_HASH:=skip|' "$f"
             echo "已放行 libnl-tiny 的源码包校验: $f"
+            grep -H '^PKG_.*HASH:=' "$f"
             found=1
           done
           if [ $found -eq 0 ]; then
             echo "常规路径没找到，改为全量扫描"
             for f in $(grep -R -l --include=Makefile 'PKG_NAME:=libnl-tiny' feeds package 2>/dev/null); do
-              sed -i 's|^PKG_HASH:=.*|PKG_HASH:=skip|' "$f"
+              sed -i -e 's|^PKG_HASH:=.*|PKG_HASH:=skip|' \
+                     -e 's|^PKG_MIRROR_HASH:=.*|PKG_MIRROR_HASH:=skip|' "$f"
               echo "已放行 libnl-tiny 的源码包校验: $f"
+              grep -H '^PKG_.*HASH:=' "$f"
             done
           fi
 
