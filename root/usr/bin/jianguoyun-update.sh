@@ -7,8 +7,9 @@
 #   jianguoyun-update.sh check                      联网查最新版本
 #   jianguoyun-update.sh install <文件> <sha256> <大小>
 #
-# 更新源默认走 jsDelivr 的三个域名（gcore / fastly / cdn），都拿不到时
-# 再试一次 gh-proxy 反代。想换源就设 UPDATE_BASE，比如指向自己的反代：
+# 清单优先走 gh-proxy / ghproxy 的 raw 反代：它们没有 jsDelivr 那种 @main
+# 长缓存，刚发版也能立刻看到新版本；反代都不通再退 jsDelivr 三域名，
+# 最后直连 raw.githubusercontent。想换源就设 UPDATE_BASE，比如指向自己的反代：
 #   UPDATE_BASE=https://example.com/gh/luanmuc/luci-app-jianguoyun-backup@main/dist
 #
 # 包一定要过 sha256 校验才会装，校验不过直接删掉退出。
@@ -20,6 +21,7 @@ REPO=luanmuc/luci-app-jianguoyun-backup
 DIST_DIR=/tmp/jianguoyun-update
 
 MIRRORS="gcore.jsdelivr.net fastly.jsdelivr.net cdn.jsdelivr.net"
+RAW_PROXIES="https://gh-proxy.com https://ghproxy.net"
 
 log() { echo "$*"; }
 err() { echo "$*" >&2; }
@@ -93,6 +95,15 @@ fetch_manifest() {
 		return 1
 	fi
 
+	# raw 反代优先：jsDelivr 的 @main 路径有长缓存，发版后可能十几小时还是旧清单
+	for _p in $RAW_PROXIES; do
+		_base="$_p/https://raw.githubusercontent.com/$REPO/main/dist"
+		if fetch "$_base/manifest-$_fmt.json" "$_out"; then
+			echo "$_base"
+			return 0
+		fi
+	done
+
 	for _m in $MIRRORS; do
 		_base="https://$_m/gh/$REPO@main/dist"
 		if fetch "$_base/manifest-$_fmt.json" "$_out"; then
@@ -101,11 +112,42 @@ fetch_manifest() {
 		fi
 	done
 
-	_base="https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/main/dist"
+	# 直连 raw，国内通常不通，留着兜底
+	_base="https://raw.githubusercontent.com/$REPO/main/dist"
 	if fetch "$_base/manifest-$_fmt.json" "$_out"; then
 		echo "$_base"
 		return 0
 	fi
+
+	return 1
+}
+
+# 下载包：包名带版本号，每个版本都是新路径，CDN 缓存不影响，多源只是为了防单点
+# 用法：fetch_pkg <清单用的基址> <文件名> <输出文件>，成功时把实际基址打到 stdout
+fetch_pkg() {
+	_base0=$1
+	_f=$2
+	_out=$3
+	_seen=0
+
+	for _b in "$_base0" \
+		"https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/main/dist" \
+		"https://ghproxy.net/https://raw.githubusercontent.com/$REPO/main/dist" \
+		"https://gcore.jsdelivr.net/gh/$REPO@main/dist" \
+		"https://fastly.jsdelivr.net/gh/$REPO@main/dist" \
+		"https://cdn.jsdelivr.net/gh/$REPO@main/dist" \
+		"https://raw.githubusercontent.com/$REPO/main/dist"; do
+		[ -n "$_b" ] || continue
+		# 清单基址已经在第一位试过，后面同样的地址不再试第二遍
+		if [ "$_seen" = 1 ] && [ "$_b" = "$_base0" ]; then
+			continue
+		fi
+		_seen=1
+		if fetch "$_b/$_f" "$_out"; then
+			echo "$_b"
+			return 0
+		fi
+	done
 
 	return 1
 }
@@ -224,12 +266,12 @@ cmd_install() {
 		exit 1
 	fi
 
-	log "下载 $_base/$_file"
 	rm -f "$_pkg"
-	if ! fetch "$_base/$_file" "$_pkg"; then
-		err "下载失败：$_base/$_file"
+	_src=$(fetch_pkg "$_base" "$_file" "$_pkg") || {
+		err "下载失败：所有源都试过了"
 		exit 1
-	fi
+	}
+	log "下载自 $_src/$_file"
 
 	_got=$(sha256sum "$_pkg" 2>/dev/null | awk '{ print $1 }')
 	if [ "$_got" != "$_sha" ]; then

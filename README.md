@@ -17,7 +17,7 @@
 - **日志**
   - 运行日志（过程）与审计日志（每次操作一行结论）
 - **插件更新**
-  - 走 jsDelivr 的 CDN 通道（gcore / fastly / cdn 三个域名轮询，兜底 gh-proxy），
+  - 清单优先走 gh-proxy / ghproxy 的 raw 反代（无 CDN 长缓存），再退 gcore / fastly / cdn 三个 jsDelivr 域名，最后直连 raw，
     下载后强制 sha256 校验再安装，只换插件文件，WebDAV 帐号和备份计划都不动
   - 想换源可以设 `UPDATE_BASE` 指向自己的反代
 

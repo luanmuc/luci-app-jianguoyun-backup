@@ -116,8 +116,9 @@ return view.extend({
 
 			kit.card({
 				title: '在线更新',
-				desc: '从 jsDelivr 的 CDN 通道取最新包，下载后先做 sha256 校验再安装。' +
-				      '三个域名都连不上时会自动退到 gh-proxy 反代；全都不通只影响本页，不影响备份功能。'
+				desc: '清单优先走 gh-proxy / ghproxy 的 raw 反代（没有 CDN 长缓存，发版后立刻可见），' +
+				      '再退 jsDelivr 三个域名，最后直连 raw。下载后先做 sha256 校验再安装；' +
+				      '全都不通只影响本页，不影响备份功能。'
 			}, [
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap' }, [ checkBtn, installBtn ]),
 				resultBox
