@@ -1,8 +1,8 @@
 {
   "name": "luci-app-jianguoyun-backup",
-  "version": "2.1.0-r2",
-  "file": "luci-app-jianguoyun-backup-2.1.0-r2.ipk",
-  "sha256": "dd6ed5dbefc76a7e1104e7b38356feb77180cc2a2fb12be192254df1d14026fc",
-  "size": 33095,
-  "built": "2026-11-30T00:23:54Z"
+  "version": "2.1.0-r3",
+  "file": "luci-app-jianguoyun-backup-2.1.0-r3.ipk",
+  "sha256": "7c32775745e9a0671a7c4294001458042804327658fe306eaafe5b1ed4413bdb",
+  "size": 33594,
+  "built": "2026-11-30T00:42:26Z"
 }
