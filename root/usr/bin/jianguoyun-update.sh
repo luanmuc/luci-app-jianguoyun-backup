@@ -3,13 +3,13 @@
 # 坚果云备份 - 在线更新
 #
 # 用法：
-#   selfupdate.sh status                     看本地版本和包格式，不联网
-#   selfupdate.sh check                      联网查最新版本
-#   selfupdate.sh install <文件> <sha256> <大小>
+#   jianguoyun-update.sh status                     看本地版本和包格式，不联网
+#   jianguoyun-update.sh check                      联网查最新版本
+#   jianguoyun-update.sh install <文件> <sha256> <大小>
 #
 # 更新源默认走 jsDelivr 的三个域名（gcore / fastly / cdn），都拿不到时
 # 再试一次 gh-proxy 反代。想换源就设 UPDATE_BASE，比如指向自己的反代：
-#   UPDATE_BASE=https://example.com/gh/luanmuc/luci-app-systools@main/dist
+#   UPDATE_BASE=https://example.com/gh/luanmuc/luci-app-jianguoyun-backup@main/dist
 #
 # 包一定要过 sha256 校验才会装，校验不过直接删掉退出。
 
@@ -62,8 +62,21 @@ local_version() {
 
 fetch() {
 	# fetch <url> <输出文件>
-	curl -fsSL --connect-timeout 6 --retry 2 --retry-delay 2 \
-		--max-time 120 -o "$2" "$1" 2>/dev/null
+	# 固件里一般有 curl；万一没有（精简版固件），退到 uclient-fetch / wget
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --connect-timeout 6 --retry 2 --retry-delay 2 \
+			--max-time 120 -o "$2" "$1" 2>/dev/null
+		return $?
+	fi
+	if command -v uclient-fetch >/dev/null 2>&1; then
+		uclient-fetch -q -O "$2" "$1" 2>/dev/null
+		return $?
+	fi
+	if command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1" 2>/dev/null
+		return $?
+	fi
+	return 1
 }
 
 # 依次试各个源，成功就把「实际用的基址」打到 stdout
@@ -104,6 +117,30 @@ json_val() {
 
 json_num() {
 	sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$2" | head -1
+}
+
+
+# 版本比较：ver_gt A B，A 比 B 新时返回 0。
+# 只处理 OpenWrt 常见的 x.y.z-rN 形式；认不出来的版本号由调用方兜底处理。
+# 目的是别让本地自己编的高版本被「更新」成 CDN 上的低版本。
+ver_gt() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		if (a !~ /^[0-9]+(\.[0-9]+)*(-r[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)*(-r[0-9]+)?$/)
+			exit 1
+		split(a, A, "-r"); split(b, B, "-r")
+		na = split(A[1], X, "."); nb = split(B[1], Y, ".")
+		n = (na > nb ? na : nb)
+		for (i = 1; i <= n; i++) {
+			x = (i <= na ? X[i] + 0 : 0)
+			y = (i <= nb ? Y[i] + 0 : 0)
+			if (x > y) exit 0
+			if (x < y) exit 1
+		}
+		ra = (A[2] == "" ? 0 : A[2] + 0)
+		rb = (B[2] == "" ? 0 : B[2] + 0)
+		if (ra > rb) exit 0
+		exit 1
+	}'
 }
 
 # ---------------------------------------------------------------- 动作
@@ -147,9 +184,17 @@ cmd_check() {
 	echo "sha256=$_sha"
 	echo "size=$_size"
 	echo "base=$_base"
-	if [ "$_ver" = "$_local" ]; then
+	if [ -z "$_local" ]; then
+		echo "update=yes"
+	elif [ "$_ver" = "$_local" ]; then
+		echo "update=no"
+	elif ver_gt "$_ver" "$_local"; then
+		echo "update=yes"
+	elif ver_gt "$_local" "$_ver"; then
+		# 本地版本比 CDN 还新（自己编的包），不提示更新，避免降级
 		echo "update=no"
 	else
+		# 版本号不是标准形式，比不了就按「不一样就是有更新」处理
 		echo "update=yes"
 	fi
 }
@@ -161,7 +206,7 @@ cmd_install() {
 
 	[ -n "$_file" ] && [ -n "$_sha" ] || { err "用法: selfupdate.sh install <文件> <sha256> <大小>"; exit 1; }
 	case "$_file" in
-		*/*|*..*) err "文件名不合法：$_file"; exit 1 ;;
+		-*|*/*|*..*|*[!A-Za-z0-9._-]*) err "文件名不合法：$_file"; exit 1 ;;
 	esac
 
 	_fmt=$(pkg_format)

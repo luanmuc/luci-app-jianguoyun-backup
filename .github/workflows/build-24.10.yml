@@ -38,7 +38,6 @@ on:
 
 env:
   PLUGIN_NAME: luci-app-jianguoyun-backup
-  PLUGIN_VERSION: 1.0.0
   OPENWRT_VERSION: '24.10'
   PKG_FORMAT: 'ipk'
   SDK_URL: 'https://downloads.openwrt.org/releases/24.10.7/targets/x86/64/openwrt-sdk-24.10.7-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst'

@@ -69,6 +69,10 @@ return view.extend({
 			tone: 'action',
 			busyText: '检查中…',
 			run: function () {
+				/* 每次检查前先作废上一次的结果，避免拿着旧 sha 去装 */
+				state.file = ''; state.sha256 = ''; state.size = '';
+				installBtn.disabled = true;
+				installBtn.style.opacity = '.5';
 				resultBox.innerHTML = '';
 				resultBox.appendChild(kit.note('正在连接更新源…', 'muted'));
 				return run([ 'check' ]);

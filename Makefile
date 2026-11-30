@@ -7,6 +7,8 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=Jianguoyun (Nutstore) WebDAV Backup
+LUCI_MAINTAINER:=luanmuc <luanmuc@users.noreply.github.com>
+LUCI_URL:=https://github.com/luanmuc/luci-app-jianguoyun-backup
 LUCI_DESCRIPTION:=Back up system config and installed plugins to Jianguoyun \
 	WebDAV, with light / full backup, scheduled runs and one-click restore.
 LUCI_DEPENDS:=+luci-base +curl
@@ -15,7 +17,7 @@ LUCI_LICENSE:=GPL-3.0
 
 PKG_NAME:=luci-app-jianguoyun-backup
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-3.0
 
 include $(TOPDIR)/feeds/luci/luci.mk
@@ -38,8 +40,9 @@ if [ -z "$${IPKG_INSTROOT}" ]; then
 		/etc/init.d/jianguoyun-backup enable
 		/etc/init.d/jianguoyun-backup start
 	fi
-	rm -f /tmp/luci-indexcache
+	rm -f /tmp/luci-indexcache*
 	rm -rf /tmp/luci-modulecache
+	/etc/init.d/rpcd reload 2>/dev/null
 fi
 exit 0
 endef
