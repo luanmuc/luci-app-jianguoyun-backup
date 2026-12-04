@@ -1,8 +1,8 @@
 {
   "name": "luci-app-jianguoyun-backup",
-  "version": "2.1.0-r3",
-  "file": "luci-app-jianguoyun-backup-2.1.0-r3.apk",
-  "sha256": "7bab550618c1eb0d3da5cfa32bcecacc9d2e0cf305db958c705ac6fce7d412cf",
-  "size": 33277,
-  "built": "2026-11-30T00:42:23Z"
+  "version": "2.1.0-r4",
+  "file": "luci-app-jianguoyun-backup-2.1.0-r4.apk",
+  "sha256": "d7b24ec4997e9a369ae0a8ae21e00edc1c00406b301e5d9fb56fced47b6d3f92",
+  "size": 35775,
+  "built": "2026-12-04T01:30:45Z"
 }
