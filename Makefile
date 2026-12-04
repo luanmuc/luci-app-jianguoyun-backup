@@ -17,7 +17,7 @@ LUCI_LICENSE:=GPL-3.0
 
 PKG_NAME:=luci-app-jianguoyun-backup
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-3.0
 
 include $(TOPDIR)/feeds/luci/luci.mk

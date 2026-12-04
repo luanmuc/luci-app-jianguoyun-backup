@@ -1,4 +1,5 @@
 'use strict';
+'require baseclass';
 'require fs';
 'require ui';
 
@@ -193,9 +194,13 @@ function reload(delay) {
 	setTimeout(function () { location.reload(); }, delay || 900);
 }
 
-return {
+/*
+ * LuCI 26.x 的模块加载器要求工厂返回值是 baseclass 子类，
+ * 返回普通对象会报 "factory yields invalid constructor"。
+ */
+return baseclass.extend({
 	badge: badge, card: card, kv: kv, bar: bar, empty: empty, note: note,
 	field: field, textInput: textInput, selectInput: selectInput, btn: btn,
 	notify: notify, exec: exec, parseKV: parseKV, fmtSize: fmtSize,
 	showText: showText, reload: reload
-};
+});

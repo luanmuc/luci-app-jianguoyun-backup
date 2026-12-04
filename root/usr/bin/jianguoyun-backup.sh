@@ -106,6 +106,11 @@ validate_filename() {
     if ! echo "$filename" | grep -qE '^[a-zA-Z0-9._-]+$'; then
         return 1
     fi
+
+    # 正则本身允许点，但 "." 和 ".." 是路径段，必须单独拒绝。
+    case "$filename" in
+        .|..) return 1 ;;
+    esac
     
     return 0
 }
@@ -226,7 +231,8 @@ log_audit() {
     local status="$2"
     local detail="$3"
     local timestamp=$(date "+%Y-%m-%d %H:%M:%S")
-    echo "[$timestamp] [$action] [$status] $detail" >> "$AUDIT_LOG"
+    mkdir -p "$(dirname "$AUDIT_LOG")" 2>/dev/null || true
+    echo "[$timestamp] [$action] [$status] $detail" >> "$AUDIT_LOG" 2>/dev/null || true
     
     # 限制审计日志行数
     if [ -f "$AUDIT_LOG" ]; then
@@ -276,13 +282,25 @@ detect_package_manager() {
     return 0
 }
 
+# 读取 apk 已安装包名。
+# 不能直接用 `apk list --installed` 的 $1：apk 3.x 输出的是
+# `name-version arch ...`，$1 会带上版本号，后续按包名判断安装状态、
+# reinstall 和下载都会失配。优先读 apk 数据库里的 P: 行，格式稳定。
+apk_installed_names() {
+    if [ -r /lib/apk/db/installed ]; then
+        awk '/^P:/ { print substr($0, 3) }' /lib/apk/db/installed
+    else
+        apk list --installed --manifest 2>/dev/null | awk 'NF >= 2 { print $1 }'
+    fi
+}
+
 # 列出已安装的软件包
 list_installed_packages() {
     detect_package_manager
     
     case "$PKG_MANAGER" in
         apk)
-            apk list --installed 2>/dev/null | awk '{print $1}'
+            apk_installed_names
             ;;
         opkg)
             opkg list-installed 2>/dev/null | awk '{print $1}'
@@ -338,10 +356,35 @@ install_package() {
     
     case "$PKG_MANAGER" in
         apk)
-            apk add "$pkg" 2>/dev/null
+            # 备份里的 .apk 是本机/第三方构建的包，通常没有签名；
+            # 覆盖恢复时版本号可能相同，必须 --force-reinstall 才会真正重装。
+            if [ -f "$pkg" ]; then
+                apk add --allow-untrusted --force-reinstall --force-overwrite "$pkg" 2>/dev/null
+            else
+                apk add "$pkg" 2>/dev/null
+            fi
             ;;
         opkg)
             opkg install "$pkg" 2>/dev/null
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# 一次性安装一组本地包。离线全量备份里既有插件本身，也有它依赖的库；
+# 逐个 apk add 时，排在后面的依赖还没装，apk 又无法从本地目录解析依赖，
+# 会先失败。整组交给 apk 一个事务处理，依赖顺序由 apk 自己解。
+install_package_files() {
+    detect_package_manager
+
+    case "$PKG_MANAGER" in
+        apk)
+            apk add --allow-untrusted --force-reinstall --force-overwrite "$@" 2>/dev/null
+            ;;
+        opkg)
+            opkg install "$@" 2>/dev/null
             ;;
         *)
             return 1
@@ -357,7 +400,17 @@ is_package_installed() {
     
     case "$PKG_MANAGER" in
         apk)
-            apk list --installed 2>/dev/null | grep -q "^${pkg} "
+            if [ -r /lib/apk/db/installed ]; then
+                awk -v p="$pkg" '
+                    /^P:/ { if (substr($0, 3) == p) found = 1 }
+                    END { if (found) exit 0; exit 1 }
+                ' /lib/apk/db/installed
+            else
+                apk_installed_names | awk -v p="$pkg" '
+                    $1 == p { found = 1 }
+                    END { if (found) exit 0; exit 1 }
+                '
+            fi
             ;;
         opkg)
             opkg list-installed 2>/dev/null | grep -q "^${pkg} "
@@ -551,7 +604,10 @@ log() {
     local level="$1"
     local message="$2"
     local timestamp=$(date "+%Y-%m-%d %H:%M:%S")
-    echo "[$timestamp] [$level] $message" >> "$LOG_FILE"
+    # 日志目录可能还没建（首次安装、setup_cron 早于 prepare_temp_dir），
+    # 日志写失败不能让 set -e 直接把整个脚本杀掉。
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    echo "[$timestamp] [$level] $message" >> "$LOG_FILE" 2>/dev/null || true
     # 限制日志大小（按行数和大小双重限制）
     # 每写10条日志才检查一次轮转，减少频繁文件操作
     LOG_WRITE_COUNT=$((LOG_WRITE_COUNT + 1))
@@ -690,7 +746,8 @@ get_device_info() {
 # 创建临时目录
 prepare_temp_dir() {
     rm -rf "$BACKUP_DIR"
-    mkdir -p "$BACKUP_DIR"/{system_config,plugin_data,plugin_bin}
+    # BusyBox ash 默认不做大括号展开，写成 {a,b,c} 只会建一个字面量目录。
+    mkdir -p "$BACKUP_DIR/system_config" "$BACKUP_DIR/plugin_data" "$BACKUP_DIR/plugin_bin"
     # LOCAL_BACKUP_DIR 将在 read_config 后由 prepare_temp_dir 创建
     # 确保永久存储目录存在（日志文件需要）
     mkdir -p "$PERMANENT_BACKUP_DIR"
@@ -1136,8 +1193,25 @@ backup_system_config() {
     # 复制/etc目录，排除一些不需要的内容
     mkdir -p "$BACKUP_DIR/system_config"
     
-    # 使用tar打包/etc，排除临时文件和运行时文件
-    if tar czf "$BACKUP_DIR/system_config/etc_backup.tar.gz"         --exclude='/etc/rc.d/S*'         --exclude='/etc/modules-boot.d/*'         --exclude='/etc/modules.d/*'         --exclude='/etc/init.d/*'         --exclude='/etc/hotplug.d/*'         --exclude='/etc/config/luci*'         /etc 2>/dev/null; then
+    # 使用 tar 打包 /etc。这里必须用 -C / 和相对路径（etc/...）：
+    # tar 自己会去掉绝对路径开头的 /，原来的 --exclude='/etc/init.d/*'
+    # 因此永远匹配不到 etc/init.d/*，结果把 init.d、rc.d、luci 配置
+    # 一起打进系统配置包，跨版本恢复时很容易把旧启动脚本盖回来。
+    if tar czf "$BACKUP_DIR/system_config/etc_backup.tar.gz" \
+        -C / \
+        --exclude='etc/rc.d/*' \
+        --exclude='etc/uci-defaults/*' \
+        --exclude='etc/apk/*' \
+        --exclude='etc/opkg/*' \
+        --exclude='etc/modules-boot.d/*' \
+        --exclude='etc/modules.d/*' \
+        --exclude='etc/init.d/*' \
+        --exclude='etc/hotplug.d/*' \
+        --exclude='etc/config/luci*' \
+        --exclude='etc/jianguoyun-backup/local/*' \
+        --exclude='etc/jianguoyun-backup/snapshots/*' \
+        --exclude='etc/jianguoyun-backup/*.log' \
+        etc 2>/dev/null; then
         log_info "系统配置备份成功"
         return 0
     else
@@ -1152,9 +1226,16 @@ backup_plugin_config() {
     
     mkdir -p "$BACKUP_DIR/plugin_data/configs"
     
-    # 备份所有UCI配置文件
+    # 备份所有 UCI 配置文件，但和系统配置包保持一致，跳过 luci*：
+    # 这类配置跟当前 LuCI 版本/主题强相关，跨版本恢复旧值容易把界面配置带坏。
     if [ -d /etc/config ]; then
-        cp -a /etc/config/* "$BACKUP_DIR/plugin_data/configs/" 2>/dev/null
+        for cfg in /etc/config/*; do
+            [ -f "$cfg" ] || continue
+            case "$(basename "$cfg")" in
+                luci*) continue ;;
+            esac
+            cp -a "$cfg" "$BACKUP_DIR/plugin_data/configs/" 2>/dev/null
+        done
         log_info "UCI配置文件备份完成"
     fi
     
@@ -1529,6 +1610,29 @@ cleanup_local_backups() {
 
 # ==================== 恢复功能 ====================
 
+# 解压前检查 tar 成员，拒绝绝对路径和 ..，避免从云端备份里恢复出
+# 能写到 /etc 之外的文件（WebDAV 文件被替换或旧备份被污染时尤其重要）。
+validate_tar_safe() {
+    local archive="$1"
+    local list
+
+    [ -f "$archive" ] || return 1
+    list=$(mktemp /tmp/jgy-tar-list.XXXXXX 2>/dev/null) || return 1
+
+    if ! tar tzf "$archive" > "$list" 2>/dev/null; then
+        rm -f "$list"
+        return 1
+    fi
+
+    if grep -qE '(^/|(^|/)\.\.(/|$))' "$list"; then
+        rm -f "$list"
+        return 1
+    fi
+
+    rm -f "$list"
+    return 0
+}
+
 # 创建当前配置快照
 create_snapshot() {
     log_info "创建当前配置快照（恢复前保护）"
@@ -1539,10 +1643,25 @@ create_snapshot() {
     mkdir -p "$SNAPSHOT_DIR"
     mkdir -p "$SNAPSHOT_STORAGE_DIR"
     
-    # 备份整个 /etc 目录（排除运行时生成的文件）
+    # 备份整个 /etc 目录（排除运行时生成的文件）。
+    # 和 backup_system_config 一样使用 -C / + 相对路径，否则 exclude 不生效。
     log_info "备份整个 /etc 目录到快照..."
     cd /
-    if tar czf "$snapshot_file"         --exclude='/etc/rc.d/S*'         --exclude='/etc/modules-boot.d/*'         --exclude='/etc/modules.d/*'         --exclude='/etc/init.d/*'         --exclude='/etc/hotplug.d/*'         --exclude='/etc/config/luci*'         --exclude='/etc/jianguoyun-backup/local/*'         etc 2>/dev/null; then
+    if tar czf "$snapshot_file" \
+        -C / \
+        --exclude='etc/rc.d/*' \
+        --exclude='etc/uci-defaults/*' \
+        --exclude='etc/apk/*' \
+        --exclude='etc/opkg/*' \
+        --exclude='etc/modules-boot.d/*' \
+        --exclude='etc/modules.d/*' \
+        --exclude='etc/init.d/*' \
+        --exclude='etc/hotplug.d/*' \
+        --exclude='etc/config/luci*' \
+        --exclude='etc/jianguoyun-backup/local/*' \
+        --exclude='etc/jianguoyun-backup/snapshots/*' \
+        --exclude='etc/jianguoyun-backup/*.log' \
+        etc 2>/dev/null; then
         cd /
         rm -rf "$SNAPSHOT_DIR"
         
@@ -1650,13 +1769,34 @@ restore_system_config() {
     log_info "恢复系统配置"
     
     if [ -f "$backup_dir/system_config/etc_backup.tar.gz" ]; then
+        if ! validate_tar_safe "$backup_dir/system_config/etc_backup.tar.gz"; then
+            log_error "系统配置包包含非法路径，拒绝解压"
+            return 1
+        fi
+
         # 恢复配置（快照已在 do_restore 开头创建）
         cd / || {
             log_error "无法进入根目录"
             return 1
         }
         
-        if tar xzf "$backup_dir/system_config/etc_backup.tar.gz" 2>/dev/null; then
+        # 对旧版本插件生成的备份也做同样的过滤：那时备份里可能已经
+        # 打进了 init.d/rc.d、apk/opkg 状态和 luci 配置，直接解压会盖掉
+        # 新固件的启动脚本和包管理器状态。--exclude 只影响本次解压，
+        # 不会改动备份文件本身。
+        if tar --exclude='etc/init.d/*' \
+            --exclude='etc/rc.d/*' \
+            --exclude='etc/uci-defaults/*' \
+            --exclude='etc/apk/*' \
+            --exclude='etc/opkg/*' \
+            --exclude='etc/modules-boot.d/*' \
+            --exclude='etc/modules.d/*' \
+            --exclude='etc/hotplug.d/*' \
+            --exclude='etc/config/luci*' \
+            --exclude='etc/jianguoyun-backup/local/*' \
+            --exclude='etc/jianguoyun-backup/snapshots/*' \
+            --exclude='etc/jianguoyun-backup/*.log' \
+            -xzf "$backup_dir/system_config/etc_backup.tar.gz" 2>/dev/null; then
             log_success "系统配置恢复成功"
             # 提交UCI变更
             uci commit 2>/dev/null
@@ -1696,7 +1836,13 @@ restore_plugin_config_all() {
     log_info "恢复所有插件UCI配置"
     
     if [ -d "$backup_dir/plugin_data/configs" ]; then
-        cp -a "$backup_dir/plugin_data/configs"/* /etc/config/ 2>/dev/null
+        for cfg in "$backup_dir/plugin_data/configs"/*; do
+            [ -f "$cfg" ] || continue
+            case "$(basename "$cfg")" in
+                luci*) continue ;;
+            esac
+            cp -a "$cfg" /etc/config/ 2>/dev/null
+        done
         uci commit 2>/dev/null
         log_info "UCI配置恢复完成"
         return 0
@@ -1752,8 +1898,10 @@ restore_plugin_appdata_all() {
         log_info "插件数据恢复完成，共 $count 个"
         return 0
     else
-        log_warning "备份包中没有插件数据目录"
-        return 1
+        # 备份包里没有插件数据目录是正常情况（没有安装这些插件），
+        # 不应让整个恢复被判定为失败。
+        log_info "备份包中没有插件数据目录，跳过"
+        return 0
     fi
 }
 
@@ -1794,7 +1942,9 @@ reinstall_plugins_only() {
         return 1
     fi
     
-    reinstall_plugins "$backup_dir"
+    if ! reinstall_plugins "$backup_dir"; then
+        return 1
+    fi
     return 0
 }
 
@@ -2034,6 +2184,9 @@ reinstall_plugins() {
     done < "$backup_dir/plugin_data/plugin_list.txt"
     
     log_info "插件重装完成: 总计 $total，成功 $success，失败 $failed"
+    if [ "$failed" -gt 0 ]; then
+        return 1
+    fi
     return 0
 }
 
@@ -2055,21 +2208,66 @@ offline_install_plugins() {
     
     # 根据包管理器确定文件扩展名
     local pkg_ext="ipk"
+    local other_ext="apk"
     if [ "$PKG_MANAGER" = "apk" ]; then
         pkg_ext="apk"
+        other_ext="ipk"
+    fi
+
+    # 24.10 的 .ipk 备份不能直接在 25.12 上离线安装，反过来也一样。
+    # 如果只按当前扩展名 glob，目录里全是另一种格式时会静默安装 0 个包，
+    # 最后还报“恢复完成”。这里显式识别并给出可读错误。
+    local has_current=0
+    local has_other=0
+    for pkg_file in "$backup_dir/plugin_bin/packages"/*; do
+        [ -f "$pkg_file" ] || continue
+        case "$pkg_file" in
+            *."$pkg_ext") has_current=1 ;;
+            *."$other_ext") has_other=1 ;;
+        esac
+    done
+
+    if [ "$has_current" -eq 0 ]; then
+        if [ "$has_other" -eq 1 ]; then
+            log_error "备份包是 .${other_ext} 格式，与当前 ${pkg_ext} 包管理器不兼容，请用对应固件版本的备份恢复"
+        else
+            log_error "备份包中没有离线安装包"
+        fi
+        return 1
+    fi
+
+    if [ "$PKG_MANAGER" = "apk" ]; then
+        # apk 必须整组安装：只装单个包时，依赖包即使就在同一目录，
+        # apk 也不会自动从本地文件解析依赖，会报 unsatisfied dependency。
+        set -- "$backup_dir/plugin_bin/packages"/*.${pkg_ext}
+        if install_package_files "$@"; then
+            success=$#
+        else
+            log_warning "整组安装失败，改为逐个重试以尽量恢复"
+            for pkg_file in "$@"; do
+                if install_package "$pkg_file"; then
+                    success=$((success + 1))
+                else
+                    failed=$((failed + 1))
+                fi
+            done
+        fi
+    else
+        for pkg_file in "$backup_dir/plugin_bin/packages"/*.${pkg_ext}; do
+            if [ -f "$pkg_file" ]; then
+                if install_package "$pkg_file"; then
+                    success=$((success + 1))
+                else
+                    failed=$((failed + 1))
+                fi
+            fi
+        done
     fi
     
-    for pkg_file in "$backup_dir/plugin_bin/packages"/*.${pkg_ext}; do
-        if [ -f "$pkg_file" ]; then
-            if install_package "$pkg_file"; then
-                success=$((success + 1))
-            else
-                failed=$((failed + 1))
-            fi
-        fi
-    done
-    
     log_info "离线插件安装完成: 成功 $success，失败 $failed"
+    if [ "$failed" -gt 0 ]; then
+        return 1
+    fi
     return 0
 }
 
@@ -2116,6 +2314,13 @@ list_plugins_cmd() {
         exit 1
     fi
     
+    # 解压前同样校验 tar 成员，避免“只列出插件”的入口被恶意备份包穿越路径。
+    if ! validate_tar_safe "$tmp_dir/$filename"; then
+        log_error "备份包包含非法路径，拒绝解压"
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
+
     # 解压
     log_info "解压备份文件"
     if ! tar -xzf "$tmp_dir/$filename" -C "$tmp_dir" 2>/dev/null; then
@@ -2179,6 +2384,7 @@ do_restore() {
     update_status "running" "5" "准备恢复..."
     
     read_config
+    local restore_failed=0
     
     # 恢复前创建快照（无论什么模式都创建）
     update_status "running" "10" "创建配置快照..."
@@ -2220,6 +2426,15 @@ do_restore() {
         log_info "无校验和文件，跳过完整性验证"
     fi
     
+    # 解压前检查 tar 成员，拒绝绝对路径和 ..，避免备份包写到 RESTORE_DIR 之外
+    if ! validate_tar_safe "$local_file"; then
+        log_error "备份包包含非法路径，拒绝解压"
+        rm -f "$local_file" "$checksum_file"
+        update_status "failed" "100" "备份包路径非法"
+        log_audit "restore" "failed" "备份包包含非法路径"
+        return 1
+    fi
+
     # 解压备份包
     rm -rf "$RESTORE_DIR"
     mkdir -p "$RESTORE_DIR"
@@ -2241,35 +2456,35 @@ do_restore() {
     case "$mode" in
         system_only)
             # 仅恢复系统配置
-            restore_system_config "$RESTORE_DIR"
+            restore_system_config "$RESTORE_DIR" || restore_failed=1
             ;;
         plugin_config_only)
             # 仅恢复插件配置
             update_status "running" "60" "恢复插件配置..."
-            restore_plugin_config "$RESTORE_DIR"
+            restore_plugin_config "$RESTORE_DIR" || restore_failed=1
             ;;
         reinstall_only)
             # 仅重装插件，不恢复配置
             update_status "running" "60" "重装插件..."
-            reinstall_plugins_only "$RESTORE_DIR"
+            reinstall_plugins_only "$RESTORE_DIR" || restore_failed=1
             ;;
         system_plugins)
             # 恢复系统+插件配置，并重装插件
             update_status "running" "60" "恢复系统配置..."
-            restore_system_config "$RESTORE_DIR"
+            restore_system_config "$RESTORE_DIR" || restore_failed=1
             update_status "running" "70" "恢复插件配置..."
-            restore_plugin_config "$RESTORE_DIR"
+            restore_plugin_config "$RESTORE_DIR" || restore_failed=1
             update_status "running" "85" "重装插件..."
-            reinstall_plugins "$RESTORE_DIR"
+            reinstall_plugins "$RESTORE_DIR" || restore_failed=1
             ;;
         full_offline)
             # 全量离线恢复
             update_status "running" "60" "恢复系统配置..."
-            restore_system_config "$RESTORE_DIR"
+            restore_system_config "$RESTORE_DIR" || restore_failed=1
             update_status "running" "70" "恢复插件配置..."
-            restore_plugin_config "$RESTORE_DIR"
+            restore_plugin_config "$RESTORE_DIR" || restore_failed=1
             update_status "running" "85" "离线安装插件..."
-            offline_install_plugins "$RESTORE_DIR"
+            offline_install_plugins "$RESTORE_DIR" || restore_failed=1
             ;;
         custom)
             # 自定义恢复（options 已作为第4个参数传入）
@@ -2277,7 +2492,7 @@ do_restore() {
                 custom_options="system=1,config=all,appdata=all,reinstall=0"
             fi
             update_status "running" "60" "执行自定义恢复..."
-            do_restore_custom "$RESTORE_DIR" "$custom_options"
+            do_restore_custom "$RESTORE_DIR" "$custom_options" || restore_failed=1
             ;;
         *)
             log_error "未知的恢复模式: $mode"
@@ -2292,6 +2507,13 @@ do_restore() {
     # 清理
     rm -rf "$RESTORE_DIR"
     rm -f "$local_file" "$checksum_file"
+
+    if [ "$restore_failed" -ne 0 ]; then
+        update_status "failed" "100" "恢复未完全成功"
+        log_error "恢复未完全成功，请查看日志"
+        log_audit "restore" "failed" "恢复未完全成功"
+        return 1
+    fi
     
     update_status "success" "100" "恢复完成"
     log_success "========== 恢复操作完成 =========="
