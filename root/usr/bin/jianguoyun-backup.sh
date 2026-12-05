@@ -77,11 +77,14 @@ DEFAULT_TLS_INSECURE="0"
 
 # 常见插件数据目录。备份和恢复共用同一份列表，恢复时只允许写入这些目录，
 # 防止异常备份包把内容写到任意 /etc/<name>。
-PLUGIN_DATA_DIRS="/etc/AdGuardHome /etc/openclash /etc/passwall /etc/shadowvpn /etc/v2ray /etc/trojan /etc/xray /etc/ssrplus /etc/aria2 /etc/transmission /etc/samba /etc/vsftpd /etc/nginx /etc/uhttpd"
+PLUGIN_DATA_DIRS="/etc/AdGuardHome /etc/adguardhome /etc/openclash /etc/mihomo /etc/clash /etc/passwall /etc/passwall2 /etc/homeproxy /etc/shadowvpn /etc/v2ray /etc/v2raya /etc/trojan /etc/xray /etc/sing-box /etc/ssrplus /etc/mosdns /etc/smartdns /etc/aria2 /etc/transmission /etc/samba /etc/vsftpd /etc/nginx /etc/uhttpd /etc/frp /etc/tailscale /etc/zerotier"
+
+# 核心 UCI 配置：系统配置恢复负责它们，插件配置备份/恢复不应重复覆盖。
+CORE_CONFIG_FILES="network firewall dhcp system wireless dropbear uhttpd fstab"
 
 # “仅插件”模式排除的系统/基础包。OpenWrt 没有统一的“用户插件”标记，
 # 因此用保守的核心包名单过滤；用户仍可在设置里选择备份所有已安装包。
-CORE_PACKAGE_PATTERN='^(base-files|busybox|ca-bundle|dnsmasq|dnsmasq-full|dropbear|firewall4|fstools|fwtool|hostapd|hostapd-common|kernel|kmod-.*|libc|libgcc|libstdcpp|libustream-.*|logd|mtd|netifd|odhcp6c|odhcpd|odhcpd-ipv6only|opkg|apk|ppp|ppp-mod-.*|procd|procd-seccomp|procd-ujail|rpcd|rpcd-mod-.*|swconfig|ubox|ubus|ubusd|uci|uclient-fetch|uhttpd|uhttpd-mod-.*|urandom-seed|urngd|wpad|wpad-basic|wpad-basic-mbedtls|wpad-mbedtls|wifi-scripts|zlib|libjson-c|libblobmsg-json|libubox|libuci|libnl-.*|libpcap|libopenssl|libmbedtls|libustream-openssl|libustream-mbedtls)$'
+CORE_PACKAGE_PATTERN='^(base-files|busybox|ca-bundle|dnsmasq|dnsmasq-full|dropbear|firewall|firewall4|nftables|iptables|fstools|fwtool|hostapd|hostapd-common|hostapd-utils|kernel|kmod-.*|libc|libgcc|libstdcpp|libustream-.*|logd|mtd|netifd|odhcp6c|odhcpd|odhcpd-ipv6only|opkg|apk|apk-tools|apk-mbedtls|apk-openssl|ppp|ppp-mod-.*|procd|procd-seccomp|procd-ujail|rpcd|rpcd-mod-.*|swconfig|ubox|ubus|ubusd|uci|uclient-fetch|uhttpd|uhttpd-mod-.*|urandom-seed|urngd|wpad|wpad-basic|wpad-basic-mbedtls|wpad-basic-wolfssl|wpad-mbedtls|wpad-openssl|wpad-wolfssl|wifi-scripts|zlib|libjson-c|libblobmsg-json|libubox|libuci|libnl-.*|libpcap|libopenssl|libmbedtls|libustream-openssl|libustream-mbedtls)$'
 
 # 备份大小估算相关常量
 ESTIMATE_PKG_SIZE_KB=80          # 每个插件包平均大小（KB，保守估计）
@@ -132,6 +135,15 @@ validate_filename() {
     return 0
 }
 
+# 远程目录名里出现 * ? [ 时，旧的 for 循环会被 shell 当通配符展开。
+# 现在 mkdir 已改为参数展开，这里仍拒绝这些字符，避免用户配置出
+# 语义不明确的远程路径。
+contains_glob_chars() {
+    printf '%s' "$1" | grep -q '[*?]' && return 0
+    printf '%s' "$1" | grep -qF '[' && return 0
+    return 1
+}
+
 # 验证 1-100 的整数，供 UCI 导入和保留策略使用。
 validate_uint_range() {
     local value="$1"
@@ -152,6 +164,19 @@ is_allowed_appdata_name() {
     local dir
     for dir in $PLUGIN_DATA_DIRS; do
         [ "$(basename "$dir")" = "$name" ] && return 0
+    done
+    return 1
+}
+
+# 核心/UCI 配置不属于“插件配置”，避免 plugin_config_only 覆盖网络/登录设置。
+is_core_config_name() {
+    local name="$1"
+    local core
+    case "$name" in
+        luci*|jianguoyun-backup) return 0 ;;
+    esac
+    for core in $CORE_CONFIG_FILES; do
+        [ "$name" = "$core" ] && return 0
     done
     return 1
 }
@@ -435,10 +460,10 @@ install_package() {
     
     case "$PKG_MANAGER" in
         apk)
-            # 备份里的 .apk 是本机/第三方构建的包，通常没有签名；
-            # 覆盖恢复时版本号可能相同，必须 --force-reinstall 才会真正重装。
+            # apk-tools 3.x 没有 --force-reinstall（旧版 GPL apk 才有），
+            # 本地包用 --force-overwrite 覆盖同版本文件；远端包名走普通 add。
             if [ -f "$pkg" ]; then
-                apk add --allow-untrusted --force-reinstall --force-overwrite "$pkg" 2>/dev/null
+                apk add --allow-untrusted --force-overwrite "$pkg" 2>/dev/null
             else
                 apk add "$pkg" 2>/dev/null
             fi
@@ -460,7 +485,7 @@ install_package_files() {
 
     case "$PKG_MANAGER" in
         apk)
-            apk add --allow-untrusted --force-reinstall --force-overwrite "$@" 2>/dev/null
+            apk add --allow-untrusted --force-overwrite "$@" 2>/dev/null
             ;;
         opkg)
             opkg install "$@" 2>/dev/null
@@ -543,6 +568,43 @@ verify_checksum() {
     else
         return 1
     fi
+}
+
+# 生成 tar -X 的排除清单：/etc 下的所有符号链接。
+# 符号链接在恢复侧会被 validate_tar_safe 拒绝；备份时就排除，避免
+# 标准 OpenWrt 的 /etc/resolv.conf、/etc/mtab 等运行时链接把恢复卡死。
+create_symlink_exclude_file() {
+    local out="$1"
+    local raw="${out}.raw"
+
+    [ -d /etc ] && [ -r /etc ] || return 1
+    : > "$out" || return 1
+    # find 遇到不可读子目录会返回 1，但已经输出的链接仍然有效；
+    # 只有“返回失败且一个链接都没找到”才中止，避免静默漏排除。
+    local find_rc=0
+    find /etc -type l -print 2>/dev/null > "$raw" || find_rc=$?
+    if [ "$find_rc" -ne 0 ] && [ ! -s "$raw" ]; then
+        rm -f "$raw"
+        return 1
+    fi
+    if ! sed 's|^/||' "$raw" > "$out"; then
+        rm -f "$raw"
+        return 1
+    fi
+    rm -f "$raw"
+    return 0
+}
+
+# 已复制到备份目录的插件数据里也可能带符号链接；统一删掉，保证外层
+# 备份包能通过 validate_tar_safe。
+remove_backup_symlinks() {
+    # 不用 find -delete，兼容老版本 BusyBox find。find 遇到不可读目录
+    # 返回非零时不能因为 set -e 让整个备份中断。
+    find "$BACKUP_DIR/plugin_data" -type l -print 2>/dev/null |
+        while IFS= read -r link; do
+            rm -f "$link" 2>/dev/null || true
+        done || true
+    return 0
 }
 
 # ==================== 磁盘空间检查 ====================
@@ -675,12 +737,13 @@ cleanup_work_dirs() {
 cleanup_temp_files() {
     local rc="${1:-$?}"
 
-    # 确保日志写入磁盘
-    sync 2>/dev/null || true
     rm -f "/tmp/.webdav_test_$$"
     rm -f "$CURL_AUTH_FILE" 2>/dev/null || true
 
     if [ "${LOCK_HELD:-0}" = "1" ]; then
+        # 只有写操作才需要 sync；status 轮询每 5 秒调用一次，不能每次
+        # 都触发全盘 sync 拖慢路由器。
+        sync 2>/dev/null || true
         cleanup_work_dirs
         if [ "$rc" -ne 0 ]; then
             # 具体失败原因通常已经由业务函数写入；不要用通用的
@@ -855,12 +918,20 @@ read_config() {
     # 验证远程根目录，去掉首尾斜杠并拒绝路径穿越。
     REMOTE_ROOT="${REMOTE_ROOT#/}"
     REMOTE_ROOT="${REMOTE_ROOT%/}"
+    local remote_root_invalid=0
+    if [ -z "$REMOTE_ROOT" ]; then
+        remote_root_invalid=1
+    fi
     case "$REMOTE_ROOT" in
-        ''|*..*)
-            log_warning "远程根目录包含非法字符，使用默认值"
-            REMOTE_ROOT="OpenWrt_Backup"
-            ;;
+        *..*) remote_root_invalid=1 ;;
     esac
+    if contains_glob_chars "$REMOTE_ROOT"; then
+        remote_root_invalid=1
+    fi
+    if [ "$remote_root_invalid" -eq 1 ]; then
+        log_warning "远程根目录包含非法字符，使用默认值"
+        REMOTE_ROOT="OpenWrt_Backup"
+    fi
 
     # 根据配置设置本地备份目录；恢复流程也依赖这里创建目录。
     case "$BACKUP_STORAGE" in
@@ -1096,11 +1167,23 @@ webdav_mkdir() {
     remote_path="${remote_path%/}"
     [ -z "$remote_path" ] && return 0
 
-    local old_ifs="$IFS"
+    local rest="$remote_path"
     local part current=""
-    IFS='/'
-    for part in $remote_path; do
+    # 用参数展开逐段切分，不依赖 IFS/单词展开，目录名里的空格和通配符
+    # 不会被 shell 再解释。
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*)
+                part="${rest%%/*}"
+                rest="${rest#*/}"
+                ;;
+            *)
+                part="$rest"
+                rest=""
+                ;;
+        esac
         [ -n "$part" ] || continue
+
         if [ -z "$current" ]; then
             current="$part"
         else
@@ -1116,10 +1199,8 @@ webdav_mkdir() {
         fi
 
         log_error "创建远端目录失败: $current（HTTP ${WEBDAV_HTTP_CODE:-000}）"
-        IFS="$old_ifs"
         return 1
     done
-    IFS="$old_ifs"
 
     log_info "远端目录已就绪: $remote_path"
     return 0
@@ -1258,10 +1339,13 @@ webdav_list() {
 
     if [ "$ret" -ne 0 ]; then
         if [ "$ret" -eq 2 ] && [ "$WEBDAV_HTTP_CODE" = "404" ]; then
-            log_error "目录不存在: $remote_path"
-        else
-            log_error "目录列表请求失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
+            # 目录尚未创建不是错误；对调用方返回空列表，避免“轻量/全量
+            # 任一目录不存在”把整个云端列表页判成失败。
+            log_info "目录不存在，按空列表处理: $remote_path"
+            rm -f "$tmp_body"
+            return 0
         fi
+        log_error "目录列表请求失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
         rm -f "$tmp_body"
         return 1
     fi
@@ -1300,13 +1384,13 @@ webdav_delete() {
 
     local file_name
     file_name=$(basename "$remote_path")
-    if [ -n "$file_name" ] && [ "$file_name" != "." ] && [ "$file_name" != ".." ]; then
-        if ! validate_filename "$file_name" 2>/dev/null; then
-            if echo "$file_name" | grep -q '\.\.'; then
-                log_error "webdav_delete: 文件名包含非法字符: $file_name"
-                return 1
-            fi
-        fi
+    if [ -z "$file_name" ] || [ "$file_name" = "." ] || [ "$file_name" = ".." ]; then
+        log_error "webdav_delete: 文件名为空或非法"
+        return 1
+    fi
+    if ! validate_filename "$file_name" 2>/dev/null; then
+        log_error "webdav_delete: 文件名包含非法字符: $file_name"
+        return 1
     fi
 
     local url="${WEBDAV_URL%/}/${remote_path}"
@@ -1450,6 +1534,13 @@ backup_system_config() {
     
     # 复制/etc目录，排除一些不需要的内容
     mkdir -p "$BACKUP_DIR/system_config"
+
+    local symlink_list="/tmp/jianguoyun-system-symlinks.$$"
+    if ! create_symlink_exclude_file "$symlink_list"; then
+        log_error "无法生成 /etc 符号链接排除清单"
+        rm -f "$symlink_list"
+        return 1
+    fi
     
     # 使用 tar 打包 /etc。这里必须用 -C / 和相对路径（etc/...）：
     # tar 自己会去掉绝对路径开头的 /，原来的 --exclude='/etc/init.d/*'
@@ -1457,6 +1548,7 @@ backup_system_config() {
     # 一起打进系统配置包，跨版本恢复时很容易把旧启动脚本盖回来。
     if tar czf "$BACKUP_DIR/system_config/etc_backup.tar.gz" \
         -C / \
+        -X "$symlink_list" \
         --exclude='etc/rc.d/*' \
         --exclude='etc/uci-defaults/*' \
         --exclude='etc/apk/*' \
@@ -1466,6 +1558,7 @@ backup_system_config() {
         --exclude='etc/init.d/*' \
         --exclude='etc/hotplug.d/*' \
         --exclude='etc/config/luci*' \
+        --exclude='etc/config/jianguoyun-backup' \
         --exclude='etc/passwd' \
         --exclude='etc/passwd-*' \
         --exclude='etc/shadow' \
@@ -1481,9 +1574,11 @@ backup_system_config() {
         --exclude='etc/jianguoyun-backup/config_backup_*.tar.gz' \
         --exclude='etc/jianguoyun-backup/*.log' \
         etc 2>/dev/null; then
+        rm -f "$symlink_list"
         log_info "系统配置备份成功"
         return 0
     else
+        rm -f "$symlink_list"
         log_error "系统配置备份失败"
         return 1
     fi
@@ -1495,15 +1590,20 @@ backup_plugin_config() {
     
     mkdir -p "$BACKUP_DIR/plugin_data/configs"
     local failed=0
+    local cfg_name
     
-    # 备份所有 UCI 配置文件，但和系统配置包保持一致，跳过 luci*：
-    # 这类配置跟当前 LuCI 版本/主题强相关，跨版本恢复旧值容易把界面配置带坏。
+    # 只备份插件 UCI 配置；核心配置由系统配置包负责，当前 WebDAV 配置不入云。
     if [ -d /etc/config ]; then
         for cfg in /etc/config/*; do
             [ -f "$cfg" ] || continue
-            case "$(basename "$cfg")" in
-                luci*) continue ;;
-            esac
+            if [ -L "$cfg" ]; then
+                log_warning "跳过符号链接配置文件: $cfg"
+                continue
+            fi
+            cfg_name=$(basename "$cfg")
+            if is_core_config_name "$cfg_name"; then
+                continue
+            fi
             if ! cp -a "$cfg" "$BACKUP_DIR/plugin_data/configs/" 2>/dev/null; then
                 log_error "备份配置文件失败: $cfg"
                 failed=1
@@ -1515,6 +1615,10 @@ backup_plugin_config() {
     # 备份常见插件数据目录
     local dir
     for dir in $PLUGIN_DATA_DIRS; do
+        if [ -L "$dir" ]; then
+            log_warning "跳过符号链接插件数据目录: $dir"
+            continue
+        fi
         if [ -d "$dir" ]; then
             local dir_name
             dir_name=$(basename "$dir")
@@ -1527,6 +1631,8 @@ backup_plugin_config() {
         fi
     done
 
+    # 插件数据里可能含符号链接，外层备份包的 tar 校验不接受它们。
+    remove_backup_symlinks
     return "$failed"
 }
 
@@ -2008,30 +2114,39 @@ cleanup_local_backups() {
 # 能写到 /etc 之外的文件（WebDAV 文件被替换或旧备份被污染时尤其重要）。
 validate_tar_safe() {
     local archive="$1"
-    local list
+    local list filtered
 
     [ -f "$archive" ] || return 1
     list=$(mktemp /tmp/jgy-tar-list.XXXXXX 2>/dev/null) || return 1
+    filtered=$(mktemp /tmp/jgy-tar-filtered.XXXXXX 2>/dev/null) || {
+        rm -f "$list"
+        return 1
+    }
 
     if ! tar tvzf "$archive" > "$list" 2>/dev/null; then
-        rm -f "$list"
+        rm -f "$list" "$filtered"
         return 1
     fi
 
+    # 兼容旧版本备份：标准 OpenWrt 的 /etc/resolv.conf 等运行时文件是
+    # 符号链接，旧备份会原样打包。恢复侧会显式排除这些路径，因此在校验
+    # 清单里先把它们过滤掉；其他符号链接仍然拒绝。
+    grep -vE '(^| )(\./)?etc/(resolv\.conf|mtab|localtime)( |$)' "$list" > "$filtered" 2>/dev/null || true
+
     # 拒绝绝对路径和 ..
-    if grep -qE '(^| )/|(^|/)\.\.(/|$)' "$list"; then
-        rm -f "$list"
+    if grep -qE '(^| )/|(^|/)\.\.(/|$)' "$filtered"; then
+        rm -f "$list" "$filtered"
         return 1
     fi
 
     # 只允许普通文件和目录。符号链接、硬链接、块/字符设备、FIFO、socket
     # 都可能在解压时写到目标目录之外或产生设备节点。
-    if awk 'NF { t = substr($1, 1, 1); if (t != "-" && t != "d") exit 1 }' "$list"; then
-        rm -f "$list"
+    if awk 'NF { t = substr($1, 1, 1); if (t != "-" && t != "d") exit 1 }' "$filtered"; then
+        rm -f "$list" "$filtered"
         return 0
     fi
 
-    rm -f "$list"
+    rm -f "$list" "$filtered"
     return 1
 }
 
@@ -2041,10 +2156,17 @@ create_snapshot() {
     
     get_device_info
     local snapshot_file="$SNAPSHOT_STORAGE_DIR/snapshot_${TIMESTAMP}.tar.gz"
+    local symlink_list="/tmp/jianguoyun-snapshot-symlinks.$$"
     
     mkdir -p "$SNAPSHOT_DIR"
     mkdir -p "$SNAPSHOT_STORAGE_DIR"
     chmod 700 "$SNAPSHOT_STORAGE_DIR" 2>/dev/null || true
+
+    if ! create_symlink_exclude_file "$symlink_list"; then
+        log_error "无法生成 /etc 符号链接排除清单"
+        rm -f "$symlink_list"
+        return 1
+    fi
     
     # 备份整个 /etc 目录（排除运行时生成的文件）。
     # 和 backup_system_config 一样使用 -C / + 相对路径，否则 exclude 不生效。
@@ -2052,6 +2174,7 @@ create_snapshot() {
     cd /
     if tar czf "$snapshot_file" \
         -C / \
+        -X "$symlink_list" \
         --exclude='etc/rc.d/*' \
         --exclude='etc/uci-defaults/*' \
         --exclude='etc/apk/*' \
@@ -2061,12 +2184,24 @@ create_snapshot() {
         --exclude='etc/init.d/*' \
         --exclude='etc/hotplug.d/*' \
         --exclude='etc/config/luci*' \
+        --exclude='etc/config/jianguoyun-backup' \
+        --exclude='etc/passwd' \
+        --exclude='etc/passwd-*' \
+        --exclude='etc/shadow' \
+        --exclude='etc/shadow-*' \
+        --exclude='etc/group' \
+        --exclude='etc/group-*' \
+        --exclude='etc/gshadow' \
+        --exclude='etc/gshadow-*' \
+        --exclude='etc/dropbear/*' \
+        --exclude='etc/ssh/*' \
         --exclude='etc/jianguoyun-backup/local/*' \
         --exclude='etc/jianguoyun-backup/snapshots/*' \
         --exclude='etc/jianguoyun-backup/config_backup_*.tar.gz' \
         --exclude='etc/jianguoyun-backup/*.log' \
         etc 2>/dev/null; then
         cd /
+        rm -f "$symlink_list"
         rm -rf "$SNAPSHOT_DIR"
         
         if [ -s "$snapshot_file" ]; then
@@ -2074,7 +2209,7 @@ create_snapshot() {
             log_success "配置快照已保存: $snapshot_file (大小: $size)"
             # 清理旧快照；清理失败不能让已经成功的快照变成恢复失败
             cleanup_snapshots || log_warning "旧快照清理失败，不影响本次快照"
-            log_info "提示：如需回滚，可手动解压此文件到 / 目录"
+            log_info "提示：快照不包含登录账号和当前 WebDAV 配置，避免泄露凭据"
             return 0
         else
             cd /
@@ -2085,6 +2220,7 @@ create_snapshot() {
         fi
     else
         cd /
+        rm -f "$symlink_list"
         rm -rf "$SNAPSHOT_DIR"
         log_error "配置快照创建失败：tar命令执行失败"
         rm -f "$snapshot_file"
@@ -2218,29 +2354,61 @@ restore_system_config() {
         # 新固件的启动脚本和包管理器状态。--exclude 只影响本次解压，
         # 不会改动备份文件本身。
         if tar --exclude='etc/init.d/*' \
+            --exclude='./etc/init.d/*' \
             --exclude='etc/rc.d/*' \
+            --exclude='./etc/rc.d/*' \
             --exclude='etc/uci-defaults/*' \
+            --exclude='./etc/uci-defaults/*' \
             --exclude='etc/apk/*' \
+            --exclude='./etc/apk/*' \
             --exclude='etc/opkg/*' \
+            --exclude='./etc/opkg/*' \
             --exclude='etc/modules-boot.d/*' \
+            --exclude='./etc/modules-boot.d/*' \
             --exclude='etc/modules.d/*' \
+            --exclude='./etc/modules.d/*' \
             --exclude='etc/hotplug.d/*' \
+            --exclude='./etc/hotplug.d/*' \
             --exclude='etc/config/luci*' \
+            --exclude='./etc/config/luci*' \
+            --exclude='etc/resolv.conf' \
+            --exclude='./etc/resolv.conf' \
+            --exclude='etc/mtab' \
+            --exclude='./etc/mtab' \
+            --exclude='etc/localtime' \
+            --exclude='./etc/localtime' \
             --exclude='etc/passwd' \
+            --exclude='./etc/passwd' \
             --exclude='etc/passwd-*' \
+            --exclude='./etc/passwd-*' \
             --exclude='etc/shadow' \
+            --exclude='./etc/shadow' \
             --exclude='etc/shadow-*' \
+            --exclude='./etc/shadow-*' \
             --exclude='etc/group' \
+            --exclude='./etc/group' \
             --exclude='etc/group-*' \
+            --exclude='./etc/group-*' \
             --exclude='etc/gshadow' \
+            --exclude='./etc/gshadow' \
             --exclude='etc/gshadow-*' \
+            --exclude='./etc/gshadow-*' \
             --exclude='etc/dropbear/*' \
+            --exclude='./etc/dropbear/*' \
             --exclude='etc/ssh/*' \
+            --exclude='./etc/ssh/*' \
             --exclude='etc/config/jianguoyun-backup' \
+            --exclude='./etc/config/jianguoyun-backup' \
+            --exclude='etc/config/jianguoyun-backup/*' \
+            --exclude='./etc/config/jianguoyun-backup/*' \
             --exclude='etc/jianguoyun-backup/local/*' \
+            --exclude='./etc/jianguoyun-backup/local/*' \
             --exclude='etc/jianguoyun-backup/snapshots/*' \
+            --exclude='./etc/jianguoyun-backup/snapshots/*' \
             --exclude='etc/jianguoyun-backup/config_backup_*.tar.gz' \
+            --exclude='./etc/jianguoyun-backup/config_backup_*.tar.gz' \
             --exclude='etc/jianguoyun-backup/*.log' \
+            --exclude='./etc/jianguoyun-backup/*.log' \
             -xzf "$backup_dir/system_config/etc_backup.tar.gz" 2>/dev/null; then
             # 提交 UCI 变更；commit 失败不能假装恢复成功。
             if ! uci commit 2>/dev/null; then
@@ -2266,16 +2434,18 @@ restore_plugin_config() {
     
     log_info "恢复插件配置"
     
-    local ret=0
-    restore_plugin_config_all "$backup_dir" || ret=$?
-    restore_plugin_appdata_all "$backup_dir" || ret=$((ret + $?))
-    
-    if [ "$ret" -eq 0 ]; then
-        log_success "插件配置恢复完成"
-    else
-        log_warning "插件配置恢复部分失败"
+    # 配置恢复失败时不再继续覆盖插件数据，保持 fail-fast。
+    if ! restore_plugin_config_all "$backup_dir"; then
+        log_error "插件 UCI 配置恢复失败"
+        return 1
     fi
-    return "$ret"
+    if ! restore_plugin_appdata_all "$backup_dir"; then
+        log_error "插件数据恢复失败"
+        return 1
+    fi
+
+    log_success "插件配置恢复完成"
+    return 0
 }
 
 # 恢复所有插件的UCI配置
@@ -2289,10 +2459,9 @@ restore_plugin_config_all() {
         local cfg
         for cfg in "$backup_dir/plugin_data/configs"/*; do
             [ -f "$cfg" ] || continue
-            case "$(basename "$cfg")" in
-                luci*) continue ;;
-                jianguoyun-backup) continue ;;
-            esac
+            if is_core_config_name "$(basename "$cfg")"; then
+                continue
+            fi
             if ! cp -a "$cfg" /etc/config/ 2>/dev/null; then
                 log_error "恢复 UCI 配置失败: $(basename "$cfg")"
                 failed=1
@@ -2308,8 +2477,9 @@ restore_plugin_config_all() {
         fi
         return 1
     else
-        log_warning "备份包中没有插件配置"
-        return 1
+        # 没有插件配置是正常的（备份时就没有装这些插件），不算恢复失败。
+        log_info "备份包中没有插件配置，跳过"
+        return 0
     fi
 }
 
@@ -2323,9 +2493,10 @@ restore_single_plugin_config() {
         return 1
     fi
 
-    # 当前 WebDAV 配置不能从旧备份覆盖，否则恢复后可能直接失去云端连接。
-    if [ "$plugin_name" = "jianguoyun-backup" ]; then
-        log_warning "跳过当前 WebDAV 配置: jianguoyun-backup"
+    # 当前 WebDAV 配置和核心 UCI 配置都不能由“插件配置”入口覆盖；
+    # 核心配置只通过 system_only/full_offline 的系统配置包恢复。
+    if is_core_config_name "$plugin_name"; then
+        log_warning "跳过核心/当前配置: $plugin_name"
         return 0
     fi
 
@@ -2528,13 +2699,21 @@ do_restore_custom() {
     log_info "恢复选项: system=$opt_system, config=$opt_config, appdata=$opt_appdata, reinstall=$opt_reinstall"
     
     # 1. 恢复系统配置
+    local system_failed=0
     if [ "$opt_system" -eq 1 ]; then
         total_count=$((total_count + 1))
         if restore_system_config "$backup_dir"; then
             success_count=$((success_count + 1))
         else
+            system_failed=1
             fail_count=$((fail_count + 1))
         fi
+    fi
+
+    # 系统配置失败时继续覆盖插件配置/重装没有意义，直接停止。
+    if [ "$system_failed" -eq 1 ]; then
+        log_error "系统配置恢复失败，跳过后续插件配置/重装"
+        return 1
     fi
     
     # 2. 恢复插件配置
@@ -2839,26 +3018,18 @@ list_plugins_cmd() {
         exit 1
     fi
 
-    # 解压
-    log_info "解压备份文件"
-    if ! tar -xzf "$tmp_dir/$filename" -C "$tmp_dir" 2>/dev/null; then
-        log_error "解压失败"
-        rm -rf "$tmp_dir"
-        exit 1
+    # 只解压插件数据，避免“看内容”把 system_config 也解出来。备份包
+    # 的根目录是 tar 直接打包的 plugin_data/system_config，不是额外子目录。
+    log_info "解压备份文件（仅插件数据）"
+    if ! tar -xzf "$tmp_dir/$filename" -C "$tmp_dir" plugin_data 2>/dev/null; then
+        # 旧包可能用 ./plugin_data 形式；再试一次，仍失败就按无插件处理。
+        if ! tar -xzf "$tmp_dir/$filename" -C "$tmp_dir" ./plugin_data 2>/dev/null; then
+            log_warning "备份包中没有可读取的 plugin_data"
+        fi
     fi
-    
-    # 找到解压后的目录（备份包根目录）
-    local backup_dir
-    backup_dir=$(find "$tmp_dir" -maxdepth 1 -type d ! -name "$(basename "$tmp_dir")" | head -1)
-    
-    if [ -z "$backup_dir" ]; then
-        log_error "未找到备份目录"
-        rm -rf "$tmp_dir"
-        exit 1
-    fi
-    
+
     # 列出插件
-    list_backup_plugins "$backup_dir" "$list_type"
+    list_backup_plugins "$tmp_dir" "$list_type"
     
     # 清理
     rm -rf "$tmp_dir"
@@ -2903,6 +3074,8 @@ do_restore() {
     
     read_config
     local restore_failed=0
+    local archive_kb=0
+    local space_multiplier=2
     
     # 恢复前创建快照（无论什么模式都创建）。快照失败时不继续做破坏性恢复。
     update_status "running" "10" "创建配置快照..."
@@ -2958,6 +3131,23 @@ do_restore() {
         return 1
     fi
 
+    # 解压前做磁盘空间预检。备份包是压缩的，解压后通常是 2~4 倍；
+    # 空间不足时提前失败，避免解压到一半把 /tmp 撑满。
+    archive_kb=$(du -sk "$local_file" 2>/dev/null | awk '{print $1}')
+    case "$archive_kb" in
+        ''|*[!0-9]*) archive_kb=0 ;;
+    esac
+    if [ "$type" = "full" ]; then
+        space_multiplier=4
+    fi
+    if [ "$archive_kb" -le 0 ] || ! check_disk_space "$RESTORE_DIR" "$((archive_kb * space_multiplier * 1024))"; then
+        log_error "恢复所需磁盘空间不足或无法估算"
+        rm -f "$local_file" "$checksum_file"
+        update_status "failed" "100" "磁盘空间不足"
+        log_audit "restore" "failed" "恢复前磁盘空间预检失败"
+        return 1
+    fi
+
     # 解压备份包
     rm -rf "$RESTORE_DIR"
     mkdir -p "$RESTORE_DIR"
@@ -2992,22 +3182,35 @@ do_restore() {
             reinstall_plugins_only "$RESTORE_DIR" || restore_failed=1
             ;;
         system_plugins)
-            # 恢复系统+插件配置，并重装插件
+            # 恢复系统+插件配置，并重装插件。系统配置失败时不再继续
+            # 覆盖插件/重装，避免网络没恢复又触发更多变更（fail-fast）。
             update_status "running" "60" "恢复系统配置..."
-            restore_system_config "$RESTORE_DIR" || restore_failed=1
-            update_status "running" "70" "恢复插件配置..."
-            restore_plugin_config "$RESTORE_DIR" || restore_failed=1
-            update_status "running" "85" "重装插件..."
-            reinstall_plugins "$RESTORE_DIR" || restore_failed=1
+            if ! restore_system_config "$RESTORE_DIR"; then
+                restore_failed=1
+            else
+                update_status "running" "70" "恢复插件配置..."
+                if ! restore_plugin_config "$RESTORE_DIR"; then
+                    restore_failed=1
+                else
+                    update_status "running" "85" "重装插件..."
+                    reinstall_plugins "$RESTORE_DIR" || restore_failed=1
+                fi
+            fi
             ;;
         full_offline)
-            # 全量离线恢复
+            # 全量离线恢复，同样 fail-fast。
             update_status "running" "60" "恢复系统配置..."
-            restore_system_config "$RESTORE_DIR" || restore_failed=1
-            update_status "running" "70" "恢复插件配置..."
-            restore_plugin_config "$RESTORE_DIR" || restore_failed=1
-            update_status "running" "85" "离线安装插件..."
-            offline_install_plugins "$RESTORE_DIR" || restore_failed=1
+            if ! restore_system_config "$RESTORE_DIR"; then
+                restore_failed=1
+            else
+                update_status "running" "70" "恢复插件配置..."
+                if ! restore_plugin_config "$RESTORE_DIR"; then
+                    restore_failed=1
+                else
+                    update_status "running" "85" "离线安装插件..."
+                    offline_install_plugins "$RESTORE_DIR" || restore_failed=1
+                fi
+            fi
             ;;
         custom)
             # 自定义恢复（options 已作为第4个参数传入）
@@ -3150,7 +3353,17 @@ $minute $hour $FULL_DAY_MONTH * * /usr/bin/jianguoyun-backup.sh full_backup"
 
 # 导出 JSON 前转义字符串，避免 URL/路径里出现引号或反斜杠时生成坏 JSON。
 json_escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' -e 's/\r/\\r/g'
+    # 用 SOH 作为 awk 记录分隔符，避免默认按行读取时丢掉字符串末尾的换行。
+    printf '%s\001' "$1" | awk '
+        BEGIN { RS = "\001"; ORS = "" }
+        {
+            gsub(/\\/, "\\\\\\\\")
+            gsub(/"/, "\\\"")
+            gsub(/\t/, "\\t")
+            gsub(/\r/, "\\r")
+            gsub(/\n/, "\\n")
+            print
+        }'
 }
 
 # 导出配置为JSON
@@ -3270,14 +3483,19 @@ _validate_import_values() {
     
     # 远程根目录：拒绝路径穿越
     if [ -n "$_imp_remote_root" ]; then
+        local import_root_invalid=0
         case "$_imp_remote_root" in
-            *..*)
-                echo "警告：远程目录包含 ..，已跳过"
-                log_warning "配置导入：远程目录包含 ..，已跳过"
-                _imp_remote_root=""
-                has_warning=1
-                ;;
+            *..*) import_root_invalid=1 ;;
         esac
+        if contains_glob_chars "$_imp_remote_root"; then
+            import_root_invalid=1
+        fi
+        if [ "$import_root_invalid" -eq 1 ]; then
+            echo "警告：远程目录包含非法字符，已跳过"
+            log_warning "配置导入：远程目录包含非法字符，已跳过"
+            _imp_remote_root=""
+            has_warning=1
+        fi
     fi
 
     # 数字范围：云端保留数量

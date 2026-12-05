@@ -44,7 +44,7 @@ return view.extend({
 			state.sha256 = kv.sha256 || '';
 			state.size = kv.size || '';
 			state.base = kv.base || '';
-			state.update = kv.update || 'no';
+			state.update = kv.update || 'unknown';
 
 			resultBox.innerHTML = '';
 			resultBox.appendChild(line('最新版本', kv.latest || '—'));
@@ -57,8 +57,16 @@ return view.extend({
 				resultBox.appendChild(kit.note('发现新版本，点「立即更新」下载安装。装完页面会自动刷新。', 'info'));
 				installBtn.disabled = false;
 				installBtn.style.opacity = '';
-			} else {
+			} else if (state.update === 'no') {
 				resultBox.appendChild(kit.note('已经是最新版本。', 'ok'));
+				installBtn.disabled = true;
+				installBtn.style.opacity = '.5';
+			} else if (state.update === 'local_newer') {
+				resultBox.appendChild(kit.note('本地版本比更新源更新（可能是自己编译的包），已禁用自动更新，避免降级。', 'ok'));
+				installBtn.disabled = true;
+				installBtn.style.opacity = '.5';
+			} else {
+				resultBox.appendChild(kit.note('无法比较版本（版本号格式异常或更新源返回不完整），已禁用自动更新。', 'warn'));
 				installBtn.disabled = true;
 				installBtn.style.opacity = '.5';
 			}
@@ -75,7 +83,11 @@ return view.extend({
 				installBtn.style.opacity = '.5';
 				resultBox.innerHTML = '';
 				resultBox.appendChild(kit.note('正在连接更新源…', 'muted'));
-				return run([ 'check' ]);
+				return run([ 'check' ]).catch(function (err) {
+					resultBox.innerHTML = '';
+					resultBox.appendChild(kit.note('检查失败：' + ((err && err.message) || err), 'err'));
+					throw err;
+				});
 			},
 			done: showCheck
 		});

@@ -90,6 +90,8 @@ return view.extend({
 	pickPlugin: function (type, file) {
 		kit.exec([ 'list_plugins', type, file ]).then(function (out) {
 			kit.showText('包内插件 · ' + file, out);
+		}).catch(function (err) {
+			kit.notify('err', '读取包内插件失败：' + ((err && err.message) || err));
 		});
 	},
 

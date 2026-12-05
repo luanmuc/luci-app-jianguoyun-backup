@@ -17,17 +17,11 @@ LUCI_LICENSE:=GPL-3.0
 
 PKG_NAME:=luci-app-jianguoyun-backup
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=GPL-3.0
 
-include $(TOPDIR)/feeds/luci/luci.mk
-
-# conffiles / postinst / prerm 放在 include 之后，这样 luci.mk 里那句
-# "ifndef Package/.../postinst" 才会跳过它自己的默认实现。
-#
-# 末尾那次 BuildPackage 是必须的：构建系统扫包时只认这一次显式调用，
-# 少了它 make 会报 "No rule to make target package/luci-app-jianguoyun-backup/compile"。
-
+# conffiles / postinst / prerm 必须在 include luci.mk 之前定义：
+# luci.mk 结束时会执行 BuildPackage，之后再改这些定义不会生效。
 define Package/luci-app-jianguoyun-backup/conffiles
 /etc/config/jianguoyun-backup
 endef
@@ -62,4 +56,4 @@ fi
 exit 0
 endef
 
-$(eval $(call BuildPackage,luci-app-jianguoyun-backup))
+include $(TOPDIR)/feeds/luci/luci.mk

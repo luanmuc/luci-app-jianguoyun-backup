@@ -14,9 +14,13 @@
   - 只恢复系统配置
   - 配置 + 插件（联网按包名重装）
   - 完整离线恢复（用备份里的安装包）
-  - 恢复前自动快照到 `/etc/jianguoyun-backup/snapshots`
+  - 恢复前自动快照到 `/etc/jianguoyun-backup/snapshots`（快照同样排除登录文件和当前 WebDAV 凭据）
   - 默认不恢复 `/etc/passwd`、`/etc/shadow`、`/etc/group`、`/etc/dropbear`、
     `/etc/ssh` 和当前 `jianguoyun-backup` 配置，避免跨设备恢复后锁死登录或覆盖 WebDAV 凭据
+  - 备份时排除 `/etc` 下的符号链接（如 `/etc/resolv.conf`、`/etc/mtab`），
+    旧备份里的这些运行时链接在恢复时也会跳过
+  - 插件配置只备份/恢复非核心 UCI 配置；`plugin_config_only` 不会覆盖
+    网络、防火墙、DHCP、无线、登录等核心配置
 - **日志**
   - 运行日志（过程）与审计日志（每次操作一行结论）
 - **插件更新**
@@ -78,5 +82,11 @@ jianguoyun-backup.sh export_config | import_config <文件>
   打开“跳过 TLS 证书校验”（对应 `tls_insecure=1`）。
 - 全量备份范围默认 `plugins`（只打包非核心包）；选择 `all` 会把 base-files、
   busybox、内核模块等系统包也打包，体积可能几百 MB。
-- 离线安装使用 `apk add --allow-untrusted` / `opkg install`，只应对自己生成的备份
-  使用；不要恢复来源不明的备份包。
+- 离线安装使用 `apk add --allow-untrusted --force-overwrite` / `opkg install`，
+  只应对自己生成的备份使用；不要恢复来源不明的备份包。
+- `list_plugins`（界面“看内容”）只解压备份包里的 `plugin_data`，不会把系统配置
+  包展开到临时目录。
+- “检查更新”区分“已是最新”“本地版本更新”“无法比较”三种状态，后两种不会
+  自动降级安装。
+- `dist/` 是在线更新源，只能放真实构建产物；CI 不再自动 commit/push `main`，
+  发版前需在本地或 CI 手动确认后更新。

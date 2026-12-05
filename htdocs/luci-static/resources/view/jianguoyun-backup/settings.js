@@ -200,7 +200,12 @@ return view.extend({
 					kit.btn({
 						label: '测试连接', tone: 'action', busyText: '测试中…',
 						done: function (out) { kit.showText('连接测试', out); },
-						run: function () { return kit.exec([ 'test' ]); }
+						run: function () {
+							/* 测试连接前先保存，否则测的是旧配置，用户会以为新配置可用。 */
+							return saveAll().then(function () {
+								return kit.exec([ 'test' ]);
+							});
+						}
 					}),
 					kit.btn({
 						label: '写入定时任务', tone: 'action', busyText: '写入中…',

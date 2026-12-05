@@ -235,10 +235,10 @@ cmd_check() {
 		echo "update=yes"
 	elif ver_gt "$_local" "$_ver"; then
 		# 本地版本比 CDN 还新（自己编的包），不提示更新，避免降级
-		echo "update=no"
+		echo "update=local_newer"
 	else
 		# 版本号不是标准形式时不冒险升级，避免把本地高版本降级。
-		echo "update=no"
+		echo "update=unknown"
 	fi
 }
 
@@ -317,7 +317,7 @@ cmd_install() {
 	log "校验通过，开始安装"
 	case "$_fmt" in
 		apk)
-			apk add --allow-untrusted --force-reinstall --force-overwrite "$_pkg" 2>&1 || {
+			apk add --allow-untrusted --force-overwrite "$_pkg" 2>&1 || {
 				err "apk 安装失败"
 				exit 1
 			}
