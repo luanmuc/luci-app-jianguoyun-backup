@@ -27,15 +27,15 @@ function parse(text) {
 }
 
 var MODE = [
-	[ 'system_only', '只恢复系统配置（推荐）', '把 /etc 下的配置盖回去，最快最稳' ],
-	[ 'system_plugins', '配置 + 插件（联网安装）', '恢复配置后按包名重新 opkg/apk 安装' ],
-	[ 'full_offline', '完整离线恢复', '用备份里的安装包装回插件，不需要联网' ]
+	[ 'system_only', '只恢复系统配置（推荐）', '恢复 /etc 配置；默认跳过登录、SSH 和当前 WebDAV 配置' ],
+	[ 'system_plugins', '配置 + 插件（联网安装）', '恢复配置后按包名重新 opkg/apk 安装，需要联网' ],
+	[ 'full_offline', '完整离线恢复', '用备份里的安装包装回插件；只恢复自己生成的备份' ]
 ];
 
 return view.extend({
 	load: function () {
-		return kit.exec([ 'list' ]).then(parse).catch(function () {
-			return { light: [], full: [] };
+		return kit.exec([ 'list' ]).then(parse).catch(function (err) {
+			return { light: [], full: [], error: (err && err.message) || '无法获取云端备份列表' };
 		});
 	},
 
@@ -74,8 +74,13 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, [ '云端恢复' ]),
 
+			lists.error
+				? kit.note('获取备份列表失败：' + lists.error, 'err')
+				: '',
+
 			kit.note('恢复会覆盖当前配置，恢复前脚本会自动打一份快照到 /etc/jianguoyun-backup/snapshots，' +
-			         '出问题可以用快照回退。', 'warn'),
+			         '出问题可以用快照回退。为确保还能登录，默认不恢复 /etc/passwd、/etc/shadow、' +
+			         'SSH host key 和当前 WebDAV 配置。', 'warn'),
 
 			table('light', lists.light || [], '轻量备份'),
 			table('full', lists.full || [], '全量备份')

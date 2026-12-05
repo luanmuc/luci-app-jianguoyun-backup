@@ -18,10 +18,10 @@
 				"/var/run/jianguoyun-backup.status": [
 					"read"
 				],
-				"/var/log/jianguoyun-backup.log": [
+				"/etc/jianguoyun-backup/backup.log": [
 					"read"
 				],
-				"/var/log/jianguoyun-backup-audit.log": [
+				"/etc/jianguoyun-backup/audit.log": [
 					"read"
 				]
 			}
@@ -46,10 +46,10 @@
 				"/var/run/jianguoyun-backup.status": [
 					"write"
 				],
-				"/var/log/jianguoyun-backup.log": [
+				"/etc/jianguoyun-backup/backup.log": [
 					"write"
 				],
-				"/var/log/jianguoyun-backup-audit.log": [
+				"/etc/jianguoyun-backup/audit.log": [
 					"write"
 				],
 				"/usr/bin/jianguoyun-update.sh": [

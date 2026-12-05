@@ -7,6 +7,9 @@ set -eu
 if (set -o pipefail) 2>/dev/null; then
     set -o pipefail
 fi
+# 备份包、日志和临时文件都可能包含 /etc/shadow、Wi-Fi 密码等敏感内容。
+# 统一收紧默认权限，避免在 umask=022 的固件上生成 644 文件。
+umask 077
 
 # 仅使用系统自带工具：curl, tar, uci, md5sum, base64
 # 兼容 OpenWrt 24.10/25.12
@@ -69,6 +72,16 @@ CONFIG_VERSION=1
 
 DEFAULT_MAX_LOCAL_BACKUPS=5
 DEFAULT_MAX_REMOTE_BACKUPS=10
+DEFAULT_FULL_BACKUP_SCOPE="plugins"
+DEFAULT_TLS_INSECURE="0"
+
+# 常见插件数据目录。备份和恢复共用同一份列表，恢复时只允许写入这些目录，
+# 防止异常备份包把内容写到任意 /etc/<name>。
+PLUGIN_DATA_DIRS="/etc/AdGuardHome /etc/openclash /etc/passwall /etc/shadowvpn /etc/v2ray /etc/trojan /etc/xray /etc/ssrplus /etc/aria2 /etc/transmission /etc/samba /etc/vsftpd /etc/nginx /etc/uhttpd"
+
+# “仅插件”模式排除的系统/基础包。OpenWrt 没有统一的“用户插件”标记，
+# 因此用保守的核心包名单过滤；用户仍可在设置里选择备份所有已安装包。
+CORE_PACKAGE_PATTERN='^(base-files|busybox|ca-bundle|dnsmasq|dnsmasq-full|dropbear|firewall4|fstools|fwtool|hostapd|hostapd-common|kernel|kmod-.*|libc|libgcc|libstdcpp|libustream-.*|logd|mtd|netifd|odhcp6c|odhcpd|odhcpd-ipv6only|opkg|apk|ppp|ppp-mod-.*|procd|procd-seccomp|procd-ujail|rpcd|rpcd-mod-.*|swconfig|ubox|ubus|ubusd|uci|uclient-fetch|uhttpd|uhttpd-mod-.*|urandom-seed|urngd|wpad|wpad-basic|wpad-basic-mbedtls|wpad-mbedtls|wifi-scripts|zlib|libjson-c|libblobmsg-json|libubox|libuci|libnl-.*|libpcap|libopenssl|libmbedtls|libustream-openssl|libustream-mbedtls)$'
 
 # 备份大小估算相关常量
 ESTIMATE_PKG_SIZE_KB=80          # 每个插件包平均大小（KB，保守估计）
@@ -80,9 +93,13 @@ CURL_RETRY=2
 # 日志轮转检查频率（每写N条日志检查一次）
 LOG_ROTATE_CHECK_INTERVAL=10
 CURL_TIMEOUT=30
-# SSL 校验开关。当前为 -k（跳过证书校验），目的是兼容 CA 证书不全的老固件；
-# 代价是无法防中间人。若设备 ca-bundle 正常，建议改成空字符串。
-CURL_SSL_OPT="-k"
+# TLS 证书校验默认开启。只有用户在设置里显式打开“跳过证书校验”时才追加 -k，
+# 兼容 CA 证书不全的老固件，但不再作为默认行为。
+CURL_SSL_OPT=""
+# 上传/下载备份可能达到几百 MB，30 秒的默认超时不够用。
+CURL_TRANSFER_TIMEOUT_MULT=60
+# 每个进程自己的 curl 凭据配置文件，避免密码出现在 ps 的 --user 参数里。
+CURL_AUTH_FILE="/tmp/jianguoyun-curl.$$"
 # 重试间隔（秒）
 CURL_RETRY_DELAY_SHORT=2
 CURL_RETRY_DELAY_NORMAL=3
@@ -113,6 +130,42 @@ validate_filename() {
     esac
     
     return 0
+}
+
+# 验证 1-100 的整数，供 UCI 导入和保留策略使用。
+validate_uint_range() {
+    local value="$1"
+    local min="${2:-1}"
+    local max="${3:-100}"
+
+    case "$value" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$value" -ge "$min" ] 2>/dev/null || return 1
+    [ "$value" -le "$max" ] 2>/dev/null || return 1
+    return 0
+}
+
+# 恢复插件数据时只允许已知目录，避免备份包写到任意 /etc/<name>。
+is_allowed_appdata_name() {
+    local name="$1"
+    local dir
+    for dir in $PLUGIN_DATA_DIRS; do
+        [ "$(basename "$dir")" = "$name" ] && return 0
+    done
+    return 1
+}
+
+is_core_package() {
+    local pkg="$1"
+    printf '%s\n' "$pkg" | grep -qE "$CORE_PACKAGE_PATTERN"
+}
+
+validate_backup_scope() {
+    case "$1" in
+        plugins|all) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 # 验证备份类型
@@ -309,6 +362,32 @@ list_installed_packages() {
             return 1
             ;;
     esac
+}
+
+# 全量备份实际打包的软件包。
+# 默认只备份“非核心包”（插件及其依赖），避免把 base-files/busybox/内核模块
+# 等几百 MB 系统包全部塞进备份；用户可在设置里改成 all。
+list_backup_packages() {
+    local tmp
+    tmp=$(mktemp /tmp/jgy-pkgs.XXXXXX 2>/dev/null) || return 1
+
+    if ! list_installed_packages > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if [ "${FULL_BACKUP_SCOPE:-plugins}" = "all" ]; then
+        cat "$tmp"
+    else
+        while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            is_core_package "$pkg" && continue
+            printf '%s\n' "$pkg"
+        done < "$tmp"
+    fi
+
+    rm -f "$tmp"
+    return 0
 }
 
 # 下载软件包
@@ -516,17 +595,15 @@ estimate_backup_size() {
         estimated_size=$((estimated_size + etc_size * 1024))
     fi
     
-    # 如果是全量备份，加上已安装插件包的预估大小
+    # 如果是全量备份，加上本次实际要打包的软件包预估大小
     if [ "$type" = "full" ]; then
-        # 检测包管理器并统计已安装包数量
-        detect_package_manager
-        local pkg_count=$(list_installed_packages | wc -l)
+        detect_package_manager || true
+        local pkg_count
+        pkg_count=$(list_backup_packages 2>/dev/null | wc -l)
         
         if [ "$pkg_count" -gt 0 ]; then
-            # 按每个插件包平均 80KB 估算（保守估计）
             estimated_size=$((estimated_size + pkg_count * ESTIMATE_PKG_SIZE_KB * 1024))
         else
-            # 如果无法统计，按默认 100 个插件估算
             estimated_size=$((estimated_size + ESTIMATE_DEFAULT_PKG_COUNT * ESTIMATE_PKG_SIZE_KB * 1024))
         fi
     fi
@@ -539,6 +616,10 @@ estimate_backup_size() {
 
 # ==================== 锁文件与清理机制 ====================
 
+# 只有真正持有锁的进程才允许清理备份工作目录和锁。
+# status/log/list/test 等只读命令不会再误删正在运行的任务。
+LOCK_HELD=0
+
 # 获取锁（防止并发执行）- 使用mkdir原子操作
 acquire_lock() {
     # 尝试创建锁目录（原子操作），最多重试3次
@@ -549,6 +630,7 @@ acquire_lock() {
         if mkdir "$LOCK_DIR" 2>/dev/null; then
             # 获取锁成功，写入PID
             echo $$ > "$LOCK_DIR/pid"
+            LOCK_HELD=1
             return 0
         fi
         
@@ -574,27 +656,48 @@ acquire_lock() {
     return 1
 }
 
-# 释放锁
+# 释放锁。状态文件保留，供界面显示最近一次结果。
 release_lock() {
-    rm -rf "$LOCK_DIR"
-    rm -f "$STATUS_FILE"
+    if [ "${LOCK_HELD:-0}" = "1" ]; then
+        rm -rf "$LOCK_DIR"
+        LOCK_HELD=0
+    fi
+}
+
+# 清理工作目录，但保留 LOCAL_BACKUP_DIR（它可能在 BACKUP_DIR 内）。
+cleanup_work_dirs() {
+    rm -rf "$BACKUP_DIR/system_config" "$BACKUP_DIR/plugin_data" "$BACKUP_DIR/plugin_bin"
+    rm -rf "$RESTORE_DIR"
+    rm -rf "$SNAPSHOT_DIR"
 }
 
 # 清理临时文件（异常退出时也会执行）
 cleanup_temp_files() {
+    local rc="${1:-$?}"
+
     # 确保日志写入磁盘
     sync 2>/dev/null || true
-    
-    rm -rf "$BACKUP_DIR"
-    rm -rf "$RESTORE_DIR"
-    rm -rf "$SNAPSHOT_DIR"
     rm -f "/tmp/.webdav_test_$$"
-    update_status "idle" "0" "空闲"
-    release_lock
+    rm -f "$CURL_AUTH_FILE" 2>/dev/null || true
+
+    if [ "${LOCK_HELD:-0}" = "1" ]; then
+        cleanup_work_dirs
+        if [ "$rc" -ne 0 ]; then
+            # 具体失败原因通常已经由业务函数写入；不要用通用的
+            # “任务异常退出”把“磁盘空间不足”“上传失败”等消息覆盖掉。
+            if ! { [ -f "$STATUS_FILE" ] && grep -q '^status=failed' "$STATUS_FILE"; }; then
+                update_status "failed" "100" "任务异常退出（代码 ${rc}）" 2>/dev/null || true
+            fi
+        fi
+        release_lock
+    fi
 }
 
-# 设置 trap，确保异常退出时清理
-trap cleanup_temp_files EXIT INT TERM HUP
+# 设置 trap，确保异常退出时清理；只读命令不会触发全局清理。
+trap 'cleanup_temp_files $?' EXIT
+trap 'cleanup_temp_files 130' INT
+trap 'cleanup_temp_files 143' TERM
+trap 'cleanup_temp_files 129' HUP
 
 # ==================== 日志函数 ====================
 
@@ -645,144 +748,252 @@ log_warning() {
 
 # ==================== 配置读取 ====================
 
-# 读取UCI配置
-read_config() {
-    WEBDAV_URL=$(uci -q get jianguoyun-backup.global.webdav_url)
-    WEBDAV_USER=$(uci -q get jianguoyun-backup.global.username)
-    WEBDAV_PASS_ENC=$(uci -q get jianguoyun-backup.global.password)
-    REMOTE_ROOT=$(uci -q get jianguoyun-backup.global.remote_root)
-    MAX_REMOTE_BACKUPS=$(uci -q get jianguoyun-backup.global.max_remote_backups)
-    MAX_LOCAL_BACKUPS=$(uci -q get jianguoyun-backup.global.max_local_backups)
-    BACKUP_STORAGE=$(uci -q get jianguoyun-backup.global.backup_storage)
-    KEEP_LOCAL=$(uci -q get jianguoyun-backup.global.keep_local_backup)
-    
-    # 读取配置版本号
-    local config_ver=$(uci -q get jianguoyun-backup.global.config_version)
-    if [ -z "$config_ver" ]; then
-        # 旧版本配置，设置版本号
-        uci set jianguoyun-backup.global.config_version="$CONFIG_VERSION"
-        uci commit jianguoyun-backup
-        log_info "配置版本已初始化: $CONFIG_VERSION"
-    elif [ "$config_ver" -lt "$CONFIG_VERSION" ]; then
-        # 需要迁移配置
-        log_info "检测到旧版本配置 ($config_ver)，正在迁移到版本 $CONFIG_VERSION..."
-        # 预留迁移逻辑
-        # case "$config_ver" in
-        #     1)
-        #         # 从版本1迁移到版本2
-        #         ...
-        #         config_ver=2
-        #         ;;
-        # esac
-        uci set jianguoyun-backup.global.config_version="$CONFIG_VERSION"
-        uci commit jianguoyun-backup
-        log_info "配置迁移完成"
+# 把 WebDAV 凭据写入 600 的 curl 配置文件。
+# 这样密码不会出现在进程参数里；写入失败时调用方回退到 --user。
+write_curl_auth_file() {
+    local user_esc pass_esc
+    if [ -z "$WEBDAV_USER" ] && [ -z "$WEBDAV_PASS" ]; then
+        rm -f "$CURL_AUTH_FILE" 2>/dev/null || true
+        return 1
     fi
-    
-    # 解密密码
-    WEBDAV_PASS=$(decrypt_password "$WEBDAV_PASS_ENC")
-    
-    # 根据配置设置本地备份目录
-    case "$BACKUP_STORAGE" in
-        permanent)
-            LOCAL_BACKUP_DIR="$PERMANENT_BACKUP_DIR"
+    case "$WEBDAV_USER$WEBDAV_PASS" in
+        *'
+'*) rm -f "$CURL_AUTH_FILE" 2>/dev/null || true; return 1 ;;
+    esac
+    user_esc=$(printf '%s' "$WEBDAV_USER" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    pass_esc=$(printf '%s' "$WEBDAV_PASS" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    if ! (umask 077; printf 'user = "%s:%s"\n' "$user_esc" "$pass_esc" > "$CURL_AUTH_FILE") 2>/dev/null; then
+        rm -f "$CURL_AUTH_FILE" 2>/dev/null || true
+        return 1
+    fi
+    chmod 600 "$CURL_AUTH_FILE" 2>/dev/null || true
+    return 0
+}
+
+# 读取UCI配置。所有读取都走 uci_get，避免 set -e 因缺项直接退出。
+uci_get() {
+    uci -q get "$1" 2>/dev/null || true
+}
+
+read_config() {
+    WEBDAV_URL=$(uci_get jianguoyun-backup.global.webdav_url)
+    WEBDAV_USER=$(uci_get jianguoyun-backup.global.username)
+    WEBDAV_PASS_ENC=$(uci_get jianguoyun-backup.global.password)
+    REMOTE_ROOT=$(uci_get jianguoyun-backup.global.remote_root)
+    MAX_REMOTE_BACKUPS=$(uci_get jianguoyun-backup.global.max_remote_backups)
+    MAX_LOCAL_BACKUPS=$(uci_get jianguoyun-backup.global.max_local_backups)
+    BACKUP_STORAGE=$(uci_get jianguoyun-backup.global.backup_storage)
+    KEEP_LOCAL=$(uci_get jianguoyun-backup.global.keep_local_backup)
+    TLS_INSECURE=$(uci_get jianguoyun-backup.global.tls_insecure)
+    FULL_BACKUP_SCOPE=$(uci_get jianguoyun-backup.global.full_backup_scope)
+
+    # 读取配置版本号。非数字版本号按旧配置处理，不再参与 [ -lt ] 比较。
+    local config_ver
+    config_ver=$(uci_get jianguoyun-backup.global.config_version)
+    case "$config_ver" in
+        ''|*[!0-9]*)
+            uci set jianguoyun-backup.global.config_version="$CONFIG_VERSION" 2>/dev/null || true
+            uci commit jianguoyun-backup 2>/dev/null || true
             ;;
-        tmp|*)
-            LOCAL_BACKUP_DIR="$TEMP_BACKUP_DIR"
+        *)
+            if [ "$config_ver" -lt "$CONFIG_VERSION" ]; then
+                log_info "检测到旧版本配置 ($config_ver)，正在迁移到版本 $CONFIG_VERSION..."
+                uci set jianguoyun-backup.global.config_version="$CONFIG_VERSION" 2>/dev/null || true
+                uci commit jianguoyun-backup 2>/dev/null || true
+            fi
             ;;
     esac
-    
-    # 检测包管理器
-    detect_package_manager
-    
-    # 轻量备份定时配置
-    LIGHT_ENABLED=$(uci -q get jianguoyun-backup.light_backup.enabled)
-    LIGHT_SCHEDULE=$(uci -q get jianguoyun-backup.light_backup.schedule)
-    LIGHT_TIME=$(uci -q get jianguoyun-backup.light_backup.time)
-    LIGHT_DAY=$(uci -q get jianguoyun-backup.light_backup.day)
-    LIGHT_DAY_MONTH=$(uci -q get jianguoyun-backup.light_backup.day_month)
-    
-    # 全量备份定时配置
-    FULL_ENABLED=$(uci -q get jianguoyun-backup.full_backup.enabled)
-    FULL_SCHEDULE=$(uci -q get jianguoyun-backup.full_backup.schedule)
-    FULL_TIME=$(uci -q get jianguoyun-backup.full_backup.time)
-    FULL_DAY=$(uci -q get jianguoyun-backup.full_backup.day)
-    FULL_DAY_MONTH=$(uci -q get jianguoyun-backup.full_backup.day_month)
-    
-    # 默认值
+
+    # 解密密码
+    WEBDAV_PASS=$(decrypt_password "$WEBDAV_PASS_ENC")
+    write_curl_auth_file || true
+
+    # 默认值和合法性校验
     [ -z "$WEBDAV_URL" ] && WEBDAV_URL="https://dav.jianguoyun.com/dav/"
     [ -z "$REMOTE_ROOT" ] && REMOTE_ROOT="OpenWrt_Backup"
     [ -z "$MAX_REMOTE_BACKUPS" ] && MAX_REMOTE_BACKUPS="$DEFAULT_MAX_REMOTE_BACKUPS"
     [ -z "$MAX_LOCAL_BACKUPS" ] && MAX_LOCAL_BACKUPS="$DEFAULT_MAX_LOCAL_BACKUPS"
     [ -z "$BACKUP_STORAGE" ] && BACKUP_STORAGE="tmp"
     [ -z "$KEEP_LOCAL" ] && KEEP_LOCAL="0"
-    
-    # 验证远程根目录，防止路径遍历
-    if echo "$REMOTE_ROOT" | grep -q '\.\.'; then
-        log_warning "远程根目录包含非法字符，使用默认值"
-        REMOTE_ROOT="OpenWrt_Backup"
+    [ -z "$TLS_INSECURE" ] && TLS_INSECURE="$DEFAULT_TLS_INSECURE"
+    [ -z "$FULL_BACKUP_SCOPE" ] && FULL_BACKUP_SCOPE="$DEFAULT_FULL_BACKUP_SCOPE"
+
+    case "$BACKUP_STORAGE" in
+        permanent|tmp) ;;
+        *)
+            log_warning "本地备份存储位置无效，回退到 tmp"
+            BACKUP_STORAGE="tmp"
+            ;;
+    esac
+    case "$KEEP_LOCAL" in
+        0|1) ;;
+        *)
+            log_warning "keep_local_backup 无效，回退到 0"
+            KEEP_LOCAL="0"
+            ;;
+    esac
+    case "$TLS_INSECURE" in
+        0|1) ;;
+        *)
+            log_warning "tls_insecure 无效，回退到 0"
+            TLS_INSECURE="$DEFAULT_TLS_INSECURE"
+            ;;
+    esac
+    if ! validate_backup_scope "$FULL_BACKUP_SCOPE"; then
+        log_warning "full_backup_scope 无效，回退到 $DEFAULT_FULL_BACKUP_SCOPE"
+        FULL_BACKUP_SCOPE="$DEFAULT_FULL_BACKUP_SCOPE"
     fi
+    if ! validate_uint_range "$MAX_REMOTE_BACKUPS" 1 100; then
+        log_warning "云端保留数量无效，回退到 $DEFAULT_MAX_REMOTE_BACKUPS"
+        MAX_REMOTE_BACKUPS="$DEFAULT_MAX_REMOTE_BACKUPS"
+    fi
+    if ! validate_uint_range "$MAX_LOCAL_BACKUPS" 1 100; then
+        log_warning "本地保留数量无效，回退到 $DEFAULT_MAX_LOCAL_BACKUPS"
+        MAX_LOCAL_BACKUPS="$DEFAULT_MAX_LOCAL_BACKUPS"
+    fi
+
+    # 验证远程根目录，去掉首尾斜杠并拒绝路径穿越。
+    REMOTE_ROOT="${REMOTE_ROOT#/}"
+    REMOTE_ROOT="${REMOTE_ROOT%/}"
+    case "$REMOTE_ROOT" in
+        ''|*..*)
+            log_warning "远程根目录包含非法字符，使用默认值"
+            REMOTE_ROOT="OpenWrt_Backup"
+            ;;
+    esac
+
+    # 根据配置设置本地备份目录；恢复流程也依赖这里创建目录。
+    case "$BACKUP_STORAGE" in
+        permanent) LOCAL_BACKUP_DIR="$PERMANENT_BACKUP_DIR" ;;
+        *)         LOCAL_BACKUP_DIR="$TEMP_BACKUP_DIR" ;;
+    esac
+    mkdir -p "$LOCAL_BACKUP_DIR" 2>/dev/null || true
+    chmod 700 "$LOCAL_BACKUP_DIR" 2>/dev/null || true
+
+    # TLS 默认严格校验；用户显式选择兼容模式时才跳过证书校验。
+    if [ "$TLS_INSECURE" = "1" ]; then
+        CURL_SSL_OPT="-k"
+    else
+        CURL_SSL_OPT=""
+    fi
+
+    # 检测包管理器；轻量备份不依赖包管理器，失败不阻断配置读取。
+    detect_package_manager || true
+
+    # 轻量备份定时配置
+    LIGHT_ENABLED=$(uci_get jianguoyun-backup.light_backup.enabled)
+    LIGHT_SCHEDULE=$(uci_get jianguoyun-backup.light_backup.schedule)
+    LIGHT_TIME=$(uci_get jianguoyun-backup.light_backup.time)
+    LIGHT_DAY=$(uci_get jianguoyun-backup.light_backup.day)
+    LIGHT_DAY_MONTH=$(uci_get jianguoyun-backup.light_backup.day_month)
+
+    # 全量备份定时配置
+    FULL_ENABLED=$(uci_get jianguoyun-backup.full_backup.enabled)
+    FULL_SCHEDULE=$(uci_get jianguoyun-backup.full_backup.schedule)
+    FULL_TIME=$(uci_get jianguoyun-backup.full_backup.time)
+    FULL_DAY=$(uci_get jianguoyun-backup.full_backup.day)
+    FULL_DAY_MONTH=$(uci_get jianguoyun-backup.full_backup.day_month)
+
+    [ -z "$LIGHT_ENABLED" ] && LIGHT_ENABLED="0"
     [ -z "$LIGHT_SCHEDULE" ] && LIGHT_SCHEDULE="daily"
     [ -z "$LIGHT_TIME" ] && LIGHT_TIME="03:00"
     [ -z "$LIGHT_DAY" ] && LIGHT_DAY="0"
     [ -z "$LIGHT_DAY_MONTH" ] && LIGHT_DAY_MONTH="1"
+    [ -z "$FULL_ENABLED" ] && FULL_ENABLED="0"
     [ -z "$FULL_SCHEDULE" ] && FULL_SCHEDULE="weekly"
     [ -z "$FULL_TIME" ] && FULL_TIME="04:00"
     [ -z "$FULL_DAY" ] && FULL_DAY="0"
     [ -z "$FULL_DAY_MONTH" ] && FULL_DAY_MONTH="1"
-    
+
+    case "$LIGHT_ENABLED" in 0|1) ;; *) LIGHT_ENABLED="0" ;; esac
+    case "$FULL_ENABLED" in 0|1) ;; *) FULL_ENABLED="0" ;; esac
+    case "$LIGHT_SCHEDULE" in daily|weekly|monthly) ;; *) LIGHT_SCHEDULE="daily" ;; esac
+    case "$FULL_SCHEDULE" in daily|weekly|monthly) ;; *) FULL_SCHEDULE="weekly" ;; esac
+    validate_time_format "$LIGHT_TIME" || LIGHT_TIME="03:00"
+    validate_time_format "$FULL_TIME" || FULL_TIME="04:00"
+    validate_uint_range "$LIGHT_DAY" 0 6 || LIGHT_DAY="0"
+    validate_uint_range "$FULL_DAY" 0 6 || FULL_DAY="0"
+    validate_uint_range "$LIGHT_DAY_MONTH" 1 31 || LIGHT_DAY_MONTH="1"
+    validate_uint_range "$FULL_DAY_MONTH" 1 31 || FULL_DAY_MONTH="1"
+
     log_info "配置读取完成，本地备份存储位置: $BACKUP_STORAGE"
 }
 
 # 获取主机名和机型信息
 get_device_info() {
     HOSTNAME=$(uci -q get system.@system[0].hostname || echo "OpenWrt")
+    # 主机名会拼进备份文件名和远端路径，过滤成文件名安全字符。
+    HOSTNAME=$(printf '%s' "$HOSTNAME" | sed 's/[^a-zA-Z0-9_-]//g')
+    [ -n "$HOSTNAME" ] || HOSTNAME="OpenWrt"
     MODEL=$(cat /tmp/sysinfo/model 2>/dev/null || echo "Unknown")
     # 清理机型名称中的特殊字符
     MODEL=$(echo "$MODEL" | sed 's/[ /]/_/g' | sed 's/[^a-zA-Z0-9_-]//g')
     TIMESTAMP=$(date "+%Y%m%d_%H%M%S")
 }
 
-# 创建临时目录
+# 创建临时目录。只清理工作子目录，保留 LOCAL_BACKUP_DIR（可能在 BACKUP_DIR 内）。
 prepare_temp_dir() {
-    rm -rf "$BACKUP_DIR"
+    cleanup_work_dirs
     # BusyBox ash 默认不做大括号展开，写成 {a,b,c} 只会建一个字面量目录。
     mkdir -p "$BACKUP_DIR/system_config" "$BACKUP_DIR/plugin_data" "$BACKUP_DIR/plugin_bin"
-    # LOCAL_BACKUP_DIR 将在 read_config 后由 prepare_temp_dir 创建
-    # 确保永久存储目录存在（日志文件需要）
-    mkdir -p "$PERMANENT_BACKUP_DIR"
-    mkdir -p "$(dirname "$LOG_FILE")"
+    mkdir -p "$LOCAL_BACKUP_DIR" "$PERMANENT_BACKUP_DIR" "$(dirname "$LOG_FILE")"
+    chmod 700 "$PERMANENT_BACKUP_DIR" "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    chmod 700 "$LOCAL_BACKUP_DIR" 2>/dev/null || true
 }
 
-# 清理临时文件
+# 清理临时工作目录，不删除本地保留的备份文件。
 cleanup_temp() {
-    rm -rf "$BACKUP_DIR"
+    cleanup_work_dirs
 }
 
 # ==================== WebDAV 操作函数 ====================
 
 # WebDAV公共curl请求函数
-# 参数: $1=HTTP方法 $2=URL $3=输出文件(/dev/null表示丢弃) $4=额外curl参数(空格分隔)
-# 返回: 通过全局变量 WEBCDAV_HTTP_CODE 返回状态码
-# 返回值: 0=成功(2xx), 1=失败
+# 参数: $1=HTTP方法 $2=URL $3=输出文件(/dev/null表示丢弃) $4=最大耗时倍数
+#       $5...=额外 curl 参数（按参数传递，不再拼成一个字符串）
+# 返回: 通过全局变量 WEBDAV_HTTP_CODE 返回状态码
+# 返回值: 0=成功(2xx), 1=失败, 2=HTTP 404
 webdav_curl_request() {
     local method="$1"
     local url="$2"
     local output_file="$3"
-    local extra_args="$4"
-    local max_time_mult="${5:-2}"
-    
+    local max_time_mult="${4:-2}"
+    shift 4
+
     local retry=0
     local curl_exit=0
-    local tmp_output="/tmp/webdav_curl_$$"
-    
+    local tmp_output
+
+    tmp_output=$(mktemp /tmp/webdav_curl.XXXXXX 2>/dev/null) || {
+        log_error "无法创建 curl 临时文件"
+        return 1
+    }
+    chmod 600 "$tmp_output" 2>/dev/null || true
+
     while [ "$retry" -le "$CURL_RETRY" ]; do
         curl_exit=0
         local http_code
-        
-        # 构造curl命令
-        http_code=$(curl -s "$CURL_SSL_OPT"             -o "$tmp_output"             -w "%{http_code}"             --user "${WEBDAV_USER}:${WEBDAV_PASS}"             --request "$method"             --connect-timeout "$CURL_TIMEOUT"             --max-time "$((CURL_TIMEOUT * max_time_mult))"             $extra_args             "$url" 2>/dev/null) || curl_exit=$?
-        
+
+        if [ -s "$CURL_AUTH_FILE" ]; then
+            http_code=$(curl -s $CURL_SSL_OPT \
+                -o "$tmp_output" \
+                -w "%{http_code}" \
+                --config "$CURL_AUTH_FILE" \
+                --request "$method" \
+                --connect-timeout "$CURL_TIMEOUT" \
+                --max-time "$((CURL_TIMEOUT * max_time_mult))" \
+                "$@" "$url" 2>/dev/null) || curl_exit=$?
+        else
+            http_code=$(curl -s $CURL_SSL_OPT \
+                -o "$tmp_output" \
+                -w "%{http_code}" \
+                --user "${WEBDAV_USER}:${WEBDAV_PASS}" \
+                --request "$method" \
+                --connect-timeout "$CURL_TIMEOUT" \
+                --max-time "$((CURL_TIMEOUT * max_time_mult))" \
+                "$@" "$url" 2>/dev/null) || curl_exit=$?
+        fi
+
         # 网络错误处理
         if [ "$curl_exit" -ne 0 ]; then
             local err_msg
@@ -792,13 +1003,19 @@ webdav_curl_request() {
             sleep "$CURL_RETRY_DELAY_NORMAL"
             continue
         fi
-        
+
         # HTTP状态码处理
         case "$http_code" in
             200|201|204|207)
-                # 成功，复制输出文件
                 if [ "$output_file" != "/dev/null" ]; then
-                    mv "$tmp_output" "$output_file" 2>/dev/null || cp "$tmp_output" "$output_file" 2>/dev/null
+                    if ! mv "$tmp_output" "$output_file" 2>/dev/null; then
+                        if ! cp "$tmp_output" "$output_file" 2>/dev/null; then
+                            log_error "写入输出文件失败: $output_file"
+                            rm -f "$tmp_output"
+                            WEBDAV_HTTP_CODE="$http_code"
+                            return 1
+                        fi
+                    fi
                 fi
                 rm -f "$tmp_output"
                 WEBDAV_HTTP_CODE="$http_code"
@@ -819,10 +1036,23 @@ webdav_curl_request() {
                 return 1
                 ;;
             404)
-                # 404特殊处理，由调用方决定是否创建目录
+                # 404 由调用方决定是否创建目录/文件，不能当成“已存在”。
                 rm -f "$tmp_output"
                 WEBDAV_HTTP_CODE="$http_code"
                 return 2
+                ;;
+            409)
+                # PUT 到不存在的父目录时，部分 WebDAV 服务返回 409 而不是 404。
+                # 保留状态码交给上传逻辑决定是否建目录后重试。
+                rm -f "$tmp_output"
+                WEBDAV_HTTP_CODE="$http_code"
+                return 2
+                ;;
+            405)
+                # 405 只对 MKCOL 表示“目录已存在”；其他方法由调用方按失败处理。
+                rm -f "$tmp_output"
+                WEBDAV_HTTP_CODE="$http_code"
+                return 3
                 ;;
             413)
                 log_error "文件过大（HTTP 413），超出服务器限制"
@@ -842,107 +1072,114 @@ webdav_curl_request() {
                 ;;
         esac
     done
-    
+
     rm -f "$tmp_output"
     log_error "请求失败，已达最大重试次数 ($CURL_RETRY 次)"
     WEBDAV_HTTP_CODE="000"
     return 1
 }
 
-# WebDAV创建目录
+# WebDAV 创建目录（逐级创建，支持 backup/openwrt 这类多级 remote_root）。
 webdav_mkdir() {
     local remote_path="$1"
-    
-    # 参数验证
+
     if [ -z "$remote_path" ]; then
         log_error "webdav_mkdir: 远程路径不能为空"
         return 1
     fi
-    
-    # 检查路径遍历
     if echo "$remote_path" | grep -q '\.\.'; then
         log_error "webdav_mkdir: 路径包含非法字符: $remote_path"
         return 1
     fi
-    
-    local url="${WEBDAV_URL%/}/${remote_path}"
-    
-    log_info "创建远端目录: $remote_path"
-    
-    # 调用公共curl函数
-    if webdav_curl_request "MKCOL" "$url" "/dev/null" "" 2; then
-        log_info "目录创建成功或已存在: $remote_path"
-        return 0
-    fi
-    
-    local ret=$?
-    # 405表示目录已存在，也算成功
-    if [ "$ret" -eq 2 ] || [ "$WEBDAV_HTTP_CODE" = "405" ]; then
-        log_info "目录已存在: $remote_path"
-        return 0
-    fi
-    
-    return 1
+
+    remote_path="${remote_path#/}"
+    remote_path="${remote_path%/}"
+    [ -z "$remote_path" ] && return 0
+
+    local old_ifs="$IFS"
+    local part current=""
+    IFS='/'
+    for part in $remote_path; do
+        [ -n "$part" ] || continue
+        if [ -z "$current" ]; then
+            current="$part"
+        else
+            current="$current/$part"
+        fi
+
+        local url="${WEBDAV_URL%/}/${current}"
+        local ret=0
+        webdav_curl_request "MKCOL" "$url" "/dev/null" 2 || ret=$?
+
+        if [ "$ret" -eq 0 ] || [ "$ret" -eq 3 ] || [ "$WEBDAV_HTTP_CODE" = "405" ]; then
+            continue
+        fi
+
+        log_error "创建远端目录失败: $current（HTTP ${WEBDAV_HTTP_CODE:-000}）"
+        IFS="$old_ifs"
+        return 1
+    done
+    IFS="$old_ifs"
+
+    log_info "远端目录已就绪: $remote_path"
+    return 0
 }
 
 # WebDAV上传文件
 webdav_upload() {
     local local_file="$1"
     local remote_path="$2"
-    
-    # 参数验证
+
     if [ -z "$local_file" ] || [ -z "$remote_path" ]; then
         log_error "webdav_upload: 参数不能为空"
         return 1
     fi
-    
-    # 检查路径遍历
     if echo "$remote_path" | grep -q '\.\.'; then
         log_error "webdav_upload: 远程路径包含非法字符: $remote_path"
         return 1
     fi
-    
     if echo "$local_file" | grep -q '\.\.'; then
         log_error "webdav_upload: 本地路径包含非法字符: $local_file"
         return 1
     fi
-    
-    local url="${WEBDAV_URL%/}/${remote_path}"
-    
-    log_info "上传文件: $local_file -> $remote_path"
-    
     if [ ! -f "$local_file" ]; then
         log_error "本地文件不存在: $local_file"
         return 1
     fi
-    
+
+    local url="${WEBDAV_URL%/}/${remote_path}"
     local file_size
     file_size=$(du -h "$local_file" | awk '{print $1}')
-    log_info "文件大小: $file_size"
-    
-    # 第一次尝试上传
-    if webdav_curl_request "PUT" "$url" "/dev/null" "--upload-file "$local_file"" 10; then
+    log_info "上传文件: $local_file -> $remote_path ($file_size)"
+
+    local ret=0
+    webdav_curl_request "PUT" "$url" "/dev/null" "$CURL_TRANSFER_TIMEOUT_MULT" \
+        --upload-file "$local_file" || ret=$?
+
+    if [ "$ret" -eq 0 ]; then
         log_success "文件上传成功: $remote_path ($file_size)"
         return 0
     fi
-    
-    local ret=$?
-    
-    # 404表示目录不存在，尝试创建目录后重试
+
+    # 404 表示目标目录不存在；递归创建后只重试一次。
     if [ "$ret" -eq 2 ]; then
-        log_info "远端目录不存在，尝试创建..."
         local dir_path
         dir_path=$(dirname "$remote_path")
-        if webdav_mkdir "$dir_path"; then
-            # 目录创建成功，重新上传
-            if webdav_curl_request "PUT" "$url" "/dev/null" "--upload-file "$local_file"" 10; then
-                log_success "文件上传成功: $remote_path ($file_size)"
-                return 0
-            fi
+        log_info "远端目录不存在，尝试创建: $dir_path"
+        if ! webdav_mkdir "$dir_path"; then
+            log_error "远端目录创建失败，无法上传: $remote_path"
+            return 1
+        fi
+        ret=0
+        webdav_curl_request "PUT" "$url" "/dev/null" "$CURL_TRANSFER_TIMEOUT_MULT" \
+            --upload-file "$local_file" || ret=$?
+        if [ "$ret" -eq 0 ]; then
+            log_success "文件上传成功: $remote_path ($file_size)"
+            return 0
         fi
     fi
-    
-    log_error "文件上传失败: $remote_path"
+
+    log_error "文件上传失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
     return 1
 }
 
@@ -950,46 +1187,44 @@ webdav_upload() {
 webdav_download() {
     local remote_path="$1"
     local local_file="$2"
-    
-    # 参数验证
+
     if [ -z "$remote_path" ] || [ -z "$local_file" ]; then
         log_error "webdav_download: 参数不能为空"
         return 1
     fi
-    
-    # 检查路径遍历
     if echo "$remote_path" | grep -q '\.\.'; then
         log_error "webdav_download: 远程路径包含非法字符: $remote_path"
         return 1
     fi
-    
     if echo "$local_file" | grep -q '\.\.'; then
         log_error "webdav_download: 本地路径包含非法字符: $local_file"
         return 1
     fi
-    
+
+    # 恢复流程可能在任何一次备份之前执行，下载目录必须自己创建。
+    mkdir -p "$(dirname "$local_file")" 2>/dev/null || {
+        log_error "无法创建下载目录: $(dirname "$local_file")"
+        return 1
+    }
+
     local url="${WEBDAV_URL%/}/${remote_path}"
-    
     log_info "下载文件: $remote_path -> $local_file"
-    
-    # 调用公共curl函数
-    if webdav_curl_request "GET" "$url" "$local_file" "" 10; then
-        # 检查文件是否为空
-        if [ -s "$local_file" ]; then
-            log_success "文件下载成功: $remote_path"
-            return 0
-        else
-            log_error "下载的文件为空"
-            rm -f "$local_file"
-            return 1
-        fi
+
+    local ret=0
+    webdav_curl_request "GET" "$url" "$local_file" "$CURL_TRANSFER_TIMEOUT_MULT" || ret=$?
+
+    if [ "$ret" -eq 0 ] && [ -s "$local_file" ]; then
+        log_success "文件下载成功: $remote_path"
+        return 0
     fi
-    
-    local ret=$?
-    if [ "$ret" -eq 2 ]; then
+
+    if [ "$ret" -eq 2 ] && [ "$WEBDAV_HTTP_CODE" = "404" ]; then
         log_error "文件不存在: $remote_path"
+    elif [ "$ret" -eq 0 ]; then
+        log_error "下载的文件为空: $remote_path"
+    else
+        log_error "文件下载失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
     fi
-    
     rm -f "$local_file"
     return 1
 }
@@ -997,94 +1232,99 @@ webdav_download() {
 # WebDAV列出目录
 webdav_list() {
     local remote_path="$1"
-    
-    # 参数验证
+
     if [ -z "$remote_path" ]; then
         log_error "webdav_list: 远程路径不能为空"
         return 1
     fi
-    
-    # 检查路径遍历
     if echo "$remote_path" | grep -q '\.\.'; then
         log_error "webdav_list: 路径包含非法字符: $remote_path"
         return 1
     fi
-    
+
     local url="${WEBDAV_URL%/}/${remote_path}"
-    local tmp_body="/tmp/webdav_list_$$"
-    
+    local tmp_body
+    tmp_body=$(mktemp /tmp/webdav_list.XXXXXX 2>/dev/null) || {
+        log_error "无法创建目录列表临时文件"
+        return 1
+    }
+    chmod 600 "$tmp_body" 2>/dev/null || true
+
     log_info "列出远端目录: $remote_path"
-    
-    # 使用公共curl请求函数
-    if ! webdav_curl_request "PROPFIND" "$url" "$tmp_body" "--header \"Depth: 1\"" 2; then
-        # 404特殊处理
-        if [ "$WEBDAV_HTTP_CODE" = "404" ]; then
+
+    local ret=0
+    webdav_curl_request "PROPFIND" "$url" "$tmp_body" 2 \
+        --header "Depth: 1" || ret=$?
+
+    if [ "$ret" -ne 0 ]; then
+        if [ "$ret" -eq 2 ] && [ "$WEBDAV_HTTP_CODE" = "404" ]; then
             log_error "目录不存在: $remote_path"
+        else
+            log_error "目录列表请求失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
         fi
         rm -f "$tmp_body"
         return 1
     fi
-    
-    # 解析XML提取文件名
-    if grep -q "D:href" "$tmp_body" 2>/dev/null; then
-        grep -o '<D:href>[^<]*</D:href>' "$tmp_body" | 
-            sed 's/<D:href>//g;s/<\/D:href>//g' | 
-            sed "s|.*${remote_path}/||g" | 
-            grep -v '^$' | grep -v '/$'
+
+    # WebDAV 服务器可能使用 D: 或 d: 前缀。这里只取 href 的 basename，
+    # 避免把 remote_path 直接拼进 sed 正则。
+    if grep -qiE '<[A-Za-z0-9]+:href>' "$tmp_body" 2>/dev/null; then
+        grep -oE '<[A-Za-z0-9]+:href>[^<]*</[A-Za-z0-9]+:href>' "$tmp_body" |
+            sed -e 's|^<[A-Za-z0-9]*:href>||' \
+                -e 's|</[A-Za-z0-9]*:href>$||' |
+            grep -v '/$' |
+            sed 's|.*/||' |
+            grep -v '^$' || true
         rm -f "$tmp_body"
         return 0
-    else
-        log_error "目录列表解析失败，响应格式异常"
-        log_warning "排查建议：服务器返回格式可能不是标准WebDAV XML"
-        rm -f "$tmp_body"
-        return 1
     fi
+
+    log_error "目录列表解析失败，响应格式异常"
+    log_warning "排查建议：服务器返回格式可能不是标准 WebDAV XML"
+    rm -f "$tmp_body"
+    return 1
 }
+
 # WebDAV删除文件
 webdav_delete() {
     local remote_path="$1"
-    
-    # 参数验证
+
     if [ -z "$remote_path" ]; then
         log_error "webdav_delete: 远程路径不能为空"
         return 1
     fi
-    
-    # 检查路径遍历
     if echo "$remote_path" | grep -q '\.\.'; then
         log_error "webdav_delete: 路径包含非法字符: $remote_path"
         return 1
     fi
-    
-    # 验证文件名（最后一部分）
+
     local file_name
     file_name=$(basename "$remote_path")
     if [ -n "$file_name" ] && [ "$file_name" != "." ] && [ "$file_name" != ".." ]; then
         if ! validate_filename "$file_name" 2>/dev/null; then
-            # 如果不是纯文件名（可能是目录），只检查路径遍历
             if echo "$file_name" | grep -q '\.\.'; then
                 log_error "webdav_delete: 文件名包含非法字符: $file_name"
                 return 1
             fi
         fi
     fi
-    
+
     local url="${WEBDAV_URL%/}/${remote_path}"
-    
     log_info "删除远端文件: $remote_path"
-    
-    # 调用公共curl函数
-    if webdav_curl_request "DELETE" "$url" "/dev/null" "" 2; then
+
+    local ret=0
+    webdav_curl_request "DELETE" "$url" "/dev/null" 2 || ret=$?
+
+    if [ "$ret" -eq 0 ]; then
         log_info "文件删除成功: $remote_path"
         return 0
     fi
-    
-    local ret=$?
-    if [ "$ret" -eq 2 ]; then
+    if [ "$ret" -eq 2 ] && [ "$WEBDAV_HTTP_CODE" = "404" ]; then
         log_warning "文件不存在，删除跳过: $remote_path"
         return 0
     fi
-    
+
+    log_error "文件删除失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
     return 1
 }
 
@@ -1093,47 +1333,38 @@ webdav_delete() {
 
 test_connection() {
     read_config
-    
+
     if [ -z "$WEBDAV_URL" ] || [ -z "$WEBDAV_USER" ] || [ -z "$WEBDAV_PASS" ]; then
         echo "ERROR: 请先配置WebDAV地址、账号和密码"
         return 1
     fi
-    
+
     echo "正在测试WebDAV连接..."
-    
-    # 测试认证
+    [ "$TLS_INSECURE" = "1" ] && echo "WARNING: 当前已关闭 TLS 证书校验（兼容模式）"
+
     local test_url="${WEBDAV_URL%/}/${REMOTE_ROOT}"
-    local http_code=$(curl -s "$CURL_SSL_OPT" -o /dev/null -w "%{http_code}" \
-        --user "${WEBDAV_USER}:${WEBDAV_PASS}" \
-        --request PROPFIND \
-        --header "Depth: 0" \
-        --connect-timeout "$CURL_TIMEOUT" \
-        --max-time "$((CURL_TIMEOUT * 2))" \
-        "$test_url" 2>/dev/null)
-    
+    local http_code
+    if [ -s "$CURL_AUTH_FILE" ]; then
+        http_code=$(curl -s $CURL_SSL_OPT -o /dev/null -w "%{http_code}" \
+            --config "$CURL_AUTH_FILE" \
+            --request PROPFIND \
+            --header "Depth: 0" \
+            --connect-timeout "$CURL_TIMEOUT" \
+            --max-time "$((CURL_TIMEOUT * 2))" \
+            "$test_url" 2>/dev/null) || http_code="000"
+    else
+        http_code=$(curl -s $CURL_SSL_OPT -o /dev/null -w "%{http_code}" \
+            --user "${WEBDAV_USER}:${WEBDAV_PASS}" \
+            --request PROPFIND \
+            --header "Depth: 0" \
+            --connect-timeout "$CURL_TIMEOUT" \
+            --max-time "$((CURL_TIMEOUT * 2))" \
+            "$test_url" 2>/dev/null) || http_code="000"
+    fi
+
     case "$http_code" in
         207)
             echo "SUCCESS: 连接成功，认证通过"
-            # 测试写入权限
-            local test_file="${REMOTE_ROOT}/.write_test_$$"
-            echo "test" > /tmp/.webdav_test_$$
-            
-            if webdav_upload "/tmp/.webdav_test_$$" "$test_file"; then
-                webdav_delete "$test_file"
-                rm -f /tmp/.webdav_test_$$
-                echo "SUCCESS: 写入权限正常"
-                # 确保目录结构存在
-                webdav_mkdir "${REMOTE_ROOT}/light"
-                webdav_mkdir "${REMOTE_ROOT}/full"
-                echo "SUCCESS: 目录结构已就绪"
-                log_audit "test_connection" "success" "连接测试成功"
-                return 0
-            else
-                rm -f /tmp/.webdav_test_$$
-                echo "ERROR: 写入权限测试失败"
-                log_audit "test_connection" "failed" "写入权限测试失败"
-                return 1
-            fi
             ;;
         401)
             echo "ERROR: 认证失败，请检查账号和应用密码"
@@ -1142,18 +1373,12 @@ test_connection() {
             ;;
         404)
             echo "INFO: 根目录不存在，尝试创建..."
-            if webdav_mkdir "$REMOTE_ROOT"; then
-                echo "SUCCESS: 目录创建成功"
-                webdav_mkdir "${REMOTE_ROOT}/light"
-                webdav_mkdir "${REMOTE_ROOT}/full"
-                echo "SUCCESS: 连接测试通过"
-                log_audit "test_connection" "success" "连接测试成功（新建目录）"
-                return 0
-            else
-                echo "ERROR: 目录创建失败"
+            if ! webdav_mkdir "$REMOTE_ROOT"; then
+                echo "ERROR: 根目录创建失败"
                 log_audit "test_connection" "failed" "目录创建失败"
                 return 1
             fi
+            echo "SUCCESS: 根目录创建成功"
             ;;
         000)
             echo "ERROR: 网络连接失败，请检查网络设置"
@@ -1166,6 +1391,35 @@ test_connection() {
             return 1
             ;;
     esac
+
+    # 确保 light/full 目录存在；任何一个失败都不能再报“目录结构已就绪”。
+    if ! webdav_mkdir "${REMOTE_ROOT}/light"; then
+        echo "ERROR: light 目录创建失败"
+        log_audit "test_connection" "failed" "light 目录创建失败"
+        return 1
+    fi
+    if ! webdav_mkdir "${REMOTE_ROOT}/full"; then
+        echo "ERROR: full 目录创建失败"
+        log_audit "test_connection" "failed" "full 目录创建失败"
+        return 1
+    fi
+    echo "SUCCESS: 目录结构已就绪"
+
+    # 写入权限测试
+    local test_file="${REMOTE_ROOT}/.write_test_$$"
+    echo "test" > /tmp/.webdav_test_$$
+    if ! webdav_upload "/tmp/.webdav_test_$$" "$test_file"; then
+        rm -f /tmp/.webdav_test_$$
+        echo "ERROR: 写入权限测试失败"
+        log_audit "test_connection" "failed" "写入权限测试失败"
+        return 1
+    fi
+    webdav_delete "$test_file" || true
+    rm -f /tmp/.webdav_test_$$
+
+    echo "SUCCESS: 写入权限正常"
+    log_audit "test_connection" "success" "连接测试成功"
+    return 0
 }
 
 # ==================== 备份功能 ====================
@@ -1173,17 +1427,21 @@ test_connection() {
 # 生成插件清单
 generate_plugin_list() {
     log_info "生成已安装插件清单"
-    if list_installed_packages > "$BACKUP_DIR/plugin_data/plugin_list.txt" 2>/dev/null; then
-        local plugin_count=$(wc -l < "$BACKUP_DIR/plugin_data/plugin_list.txt")
+
+    if list_backup_packages > "$BACKUP_DIR/plugin_data/plugin_list.txt" 2>/dev/null; then
+        local plugin_count
+        plugin_count=$(wc -l < "$BACKUP_DIR/plugin_data/plugin_list.txt")
         if [ "$plugin_count" -eq 0 ]; then
-            log_warning "警告：未检测到任何已安装插件，插件清单为空"
+            log_warning "未检测到需要备份的插件，插件清单为空"
         else
             log_info "插件清单生成成功，共 $plugin_count 个插件"
         fi
-    else
-        log_error "插件清单生成失败"
-        echo "无法获取插件列表" > "$BACKUP_DIR/plugin_data/plugin_list.txt"
+        return 0
     fi
+
+    log_error "插件清单生成失败"
+    : > "$BACKUP_DIR/plugin_data/plugin_list.txt"
+    return 1
 }
 
 # 备份系统配置
@@ -1208,8 +1466,19 @@ backup_system_config() {
         --exclude='etc/init.d/*' \
         --exclude='etc/hotplug.d/*' \
         --exclude='etc/config/luci*' \
+        --exclude='etc/passwd' \
+        --exclude='etc/passwd-*' \
+        --exclude='etc/shadow' \
+        --exclude='etc/shadow-*' \
+        --exclude='etc/group' \
+        --exclude='etc/group-*' \
+        --exclude='etc/gshadow' \
+        --exclude='etc/gshadow-*' \
+        --exclude='etc/dropbear/*' \
+        --exclude='etc/ssh/*' \
         --exclude='etc/jianguoyun-backup/local/*' \
         --exclude='etc/jianguoyun-backup/snapshots/*' \
+        --exclude='etc/jianguoyun-backup/config_backup_*.tar.gz' \
         --exclude='etc/jianguoyun-backup/*.log' \
         etc 2>/dev/null; then
         log_info "系统配置备份成功"
@@ -1225,6 +1494,7 @@ backup_plugin_config() {
     log_info "备份插件配置数据"
     
     mkdir -p "$BACKUP_DIR/plugin_data/configs"
+    local failed=0
     
     # 备份所有 UCI 配置文件，但和系统配置包保持一致，跳过 luci*：
     # 这类配置跟当前 LuCI 版本/主题强相关，跨版本恢复旧值容易把界面配置带坏。
@@ -1234,92 +1504,143 @@ backup_plugin_config() {
             case "$(basename "$cfg")" in
                 luci*) continue ;;
             esac
-            cp -a "$cfg" "$BACKUP_DIR/plugin_data/configs/" 2>/dev/null
+            if ! cp -a "$cfg" "$BACKUP_DIR/plugin_data/configs/" 2>/dev/null; then
+                log_error "备份配置文件失败: $cfg"
+                failed=1
+            fi
         done
         log_info "UCI配置文件备份完成"
     fi
     
     # 备份常见插件数据目录
-    local plugin_dirs="/etc/AdGuardHome /etc/openclash /etc/passwall /etc/shadowvpn /etc/v2ray /etc/trojan /etc/xray /etc/ssrplus /etc/aria2 /etc/transmission /etc/samba /etc/vsftpd /etc/nginx /etc/uhttpd"
-    
-    for dir in $plugin_dirs; do
+    local dir
+    for dir in $PLUGIN_DATA_DIRS; do
         if [ -d "$dir" ]; then
-            local dir_name=$(basename "$dir")
+            local dir_name
+            dir_name=$(basename "$dir")
             mkdir -p "$BACKUP_DIR/plugin_data/app_data/$dir_name"
-            cp -a "$dir"/* "$BACKUP_DIR/plugin_data/app_data/$dir_name/" 2>/dev/null
+            if ! cp -a "$dir"/. "$BACKUP_DIR/plugin_data/app_data/$dir_name/" 2>/dev/null; then
+                log_error "备份插件数据失败: $dir"
+                failed=1
+            fi
             log_info "备份插件数据: $dir"
         fi
     done
-    
-    return 0
+
+    return "$failed"
 }
 
 # 备份插件本体（全量备份）
 backup_plugin_binaries() {
-    log_info "备份插件本体文件（全量备份）"
-    
-    mkdir -p "$BACKUP_DIR/plugin_bin"
-    
-    # 获取已安装的软件包列表并下载包文件
-    detect_package_manager
-    if [ "$PKG_MANAGER" != "unknown" ]; then
-        mkdir -p "$BACKUP_DIR/plugin_bin/packages"
-        local pkg_list=$(list_installed_packages)
-        local count=0
-        local total=$(echo "$pkg_list" | wc -l)
-        
-        log_info "开始下载插件安装包，共 $total 个"
-        
-        for pkg in $pkg_list; do
-            # 跳过系统核心包
-            case "$pkg" in
-                kernel|libc|libgcc|libstdcpp|uclient*|libubox*|libuci*|libblobmsg*)
-                    continue
-                    ;;
-            esac
-            
-            # 下载包文件
-            if download_package "$pkg" "$BACKUP_DIR/plugin_bin/packages" 2>/dev/null; then
-                count=$((count + 1))
-            fi
-        done
-        
-        log_info "插件安装包下载完成，成功 $count 个"
-        
-        # 保存包列表
-        echo "$pkg_list" > "$BACKUP_DIR/plugin_bin/package_list.txt"
+    log_info "备份插件本体文件（全量备份，范围: ${FULL_BACKUP_SCOPE:-plugins}）"
+
+    mkdir -p "$BACKUP_DIR/plugin_bin/packages"
+    detect_package_manager || true
+    if [ "$PKG_MANAGER" = "unknown" ]; then
+        log_error "未识别包管理器，无法备份插件安装包"
+        return 1
     fi
-    
+
+    # 先更新索引，避免新装插件/依赖在源索引里不存在而下载失败。
+    if ! update_package_index; then
+        log_warning "软件源索引更新失败，继续尝试用现有索引下载"
+    fi
+
+    local pkg_list
+    if ! pkg_list=$(list_backup_packages); then
+        log_error "获取需要备份的软件包列表失败"
+        return 1
+    fi
+
+    local count=0
+    local total=0
+    local pkg
+    for pkg in $pkg_list; do
+        [ -n "$pkg" ] || continue
+        total=$((total + 1))
+        if download_package "$pkg" "$BACKUP_DIR/plugin_bin/packages" 2>/dev/null; then
+            count=$((count + 1))
+        else
+            log_warning "软件包下载失败，已跳过: $pkg"
+        fi
+    done
+
+    # 保存本次实际尝试的包列表，恢复时只按这份清单安装。
+    printf '%s\n' "$pkg_list" > "$BACKUP_DIR/plugin_bin/package_list.txt"
+    log_info "插件安装包下载完成，成功 $count/$total 个"
+
+    if [ "$total" -gt 0 ] && [ "$count" -lt "$total" ]; then
+        log_error "有 $((total - count)) 个软件包未能下载，全量备份不完整"
+        return 1
+    fi
+    if [ "$total" -eq 0 ]; then
+        log_warning "没有需要备份的软件包（可能全部被核心包过滤规则排除）"
+    fi
+
     return 0
 }
 
 # 清理云端旧备份
 cleanup_remote_backups() {
     local type="$1"
-    local max_count="$2"
-    
+    local max_count="${2:-10}"
+
+    case "$max_count" in
+        ''|*[!0-9]*) max_count=10 ;;
+    esac
+    [ "$max_count" -ge 1 ] || max_count=1
+
     log_info "清理云端${type}旧备份，保留最近 $max_count 个"
+
+    local tmp_all tmp_list
+    tmp_all=$(mktemp /tmp/jgy_cleanup_all.XXXXXX 2>/dev/null) || return 1
+    tmp_list=$(mktemp /tmp/jgy_cleanup.XXXXXX 2>/dev/null) || {
+        rm -f "$tmp_all"
+        return 1
+    }
+
+    if ! webdav_list "${REMOTE_ROOT}/${type}" > "$tmp_all" 2>/dev/null; then
+        log_warning "无法列出云端${type}目录，跳过清理"
+        rm -f "$tmp_all" "$tmp_list"
+        return 1
+    fi
+
+    # 只把 .tar.gz 当备份计数，.md5 是附属文件，不能单独占一个保留名额。
+    grep '\.tar\.gz$' "$tmp_all" | sort -r > "$tmp_list" || true
+
     local deleted=0
     local total=0
     local count=0
-    
-    # 先将列表写入临时文件，避免管道子shell导致变量丢失
-    local tmp_list="/tmp/jgy_cleanup_$$"
-    webdav_list "${REMOTE_ROOT}/${type}" 2>/dev/null | sort -r > "$tmp_list"
-    
-    while read -r file; do
-        [ -z "$file" ] && continue
-        count=$((count + 1))
+    local file
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
         total=$((total + 1))
+        count=$((count + 1))
         if [ "$count" -gt "$max_count" ]; then
-            webdav_delete "${REMOTE_ROOT}/${type}/${file}"
+            webdav_delete "${REMOTE_ROOT}/${type}/${file}" || true
+            webdav_delete "${REMOTE_ROOT}/${type}/${file}.md5" || true
             log_info "删除云端旧备份: $file"
             deleted=$((deleted + 1))
         fi
     done < "$tmp_list"
-    rm -f "$tmp_list"
-    
+
+    # 清理没有对应 .tar.gz 的孤立 .md5，避免目录越积越多。
+    local md5
+    while IFS= read -r md5; do
+        case "$md5" in
+            *.tar.gz.md5) ;;
+            *) continue ;;
+        esac
+        local base="${md5%.md5}"
+        if ! grep -Fqx "$base" "$tmp_list"; then
+            webdav_delete "${REMOTE_ROOT}/${type}/${md5}" || true
+            log_info "删除孤立校验文件: $md5"
+        fi
+    done < "$tmp_all"
+
+    rm -f "$tmp_all" "$tmp_list"
     log_info "云端${type}备份清理完成：共 $total 个，删除 $deleted 个，保留 $((total - deleted)) 个"
+    return 0
 }
 
 # 执行轻量备份
@@ -1350,12 +1671,30 @@ do_light_backup() {
     
     update_status "running" "20" "备份系统配置..."
     
-    # 备份内容
-    backup_system_config
+    # 备份内容；任何一步失败都必须终止，不能在包不完整时继续上传。
+    if ! backup_system_config; then
+        log_error "系统配置备份失败，终止轻量备份"
+        update_status "failed" "100" "系统配置备份失败"
+        log_audit "light_backup" "failed" "系统配置备份失败"
+        cleanup_temp
+        return 1
+    fi
     
     update_status "running" "40" "备份插件配置..."
-    backup_plugin_config
-    generate_plugin_list
+    if ! backup_plugin_config; then
+        log_error "插件配置备份失败，终止轻量备份"
+        update_status "failed" "100" "插件配置备份失败"
+        log_audit "light_backup" "failed" "插件配置备份失败"
+        cleanup_temp
+        return 1
+    fi
+    if ! generate_plugin_list; then
+        log_error "插件清单生成失败，终止轻量备份"
+        update_status "failed" "100" "插件清单生成失败"
+        log_audit "light_backup" "failed" "插件清单生成失败"
+        cleanup_temp
+        return 1
+    fi
     
     update_status "running" "60" "生成备份包..."
     
@@ -1382,8 +1721,18 @@ do_light_backup() {
         
         # 生成校验和
         update_status "running" "70" "生成校验和..."
-        local checksum=$(calculate_checksum "$local_file" "md5")
-        echo "$checksum  $(basename "$local_file")" > "${local_file}.md5"
+        local checksum
+        checksum=$(calculate_checksum "$local_file" "md5") || true
+        if [ -z "$checksum" ]; then
+            log_error "MD5 校验和生成失败，终止轻量备份"
+            update_status "failed" "100" "校验和生成失败"
+            log_audit "light_backup" "failed" "校验和生成失败"
+            rm -f "$local_file"
+            cleanup_temp
+            return 1
+        fi
+        printf '%s  %s\n' "$checksum" "$(basename "$local_file")" > "${local_file}.md5"
+        chmod 600 "${local_file}.md5" 2>/dev/null || true
         log_info "MD5校验和: $checksum"
         
         update_status "running" "80" "上传到坚果云..."
@@ -1405,10 +1754,10 @@ do_light_backup() {
             
             # 清理云端旧备份
             update_status "running" "90" "清理旧备份..."
-            cleanup_remote_backups "light" "$MAX_REMOTE_BACKUPS"
+            cleanup_remote_backups "light" "$MAX_REMOTE_BACKUPS" || log_warning "云端旧备份清理失败，不影响本次备份"
             
             # 清理本地旧备份
-            cleanup_local_backups "light"
+            cleanup_local_backups "light" || log_warning "本地旧备份清理失败，不影响本次备份"
             
             cleanup_temp
             
@@ -1480,15 +1829,39 @@ do_full_backup() {
     
     update_status "running" "15" "备份系统配置..."
     
-    # 备份内容
-    backup_system_config
+    # 备份内容；任何一步失败都必须终止，不能在包不完整时继续上传。
+    if ! backup_system_config; then
+        log_error "系统配置备份失败，终止全量备份"
+        update_status "failed" "100" "系统配置备份失败"
+        log_audit "full_backup" "failed" "系统配置备份失败"
+        cleanup_temp
+        return 1
+    fi
     
     update_status "running" "30" "备份插件配置..."
-    backup_plugin_config
-    generate_plugin_list
+    if ! backup_plugin_config; then
+        log_error "插件配置备份失败，终止全量备份"
+        update_status "failed" "100" "插件配置备份失败"
+        log_audit "full_backup" "failed" "插件配置备份失败"
+        cleanup_temp
+        return 1
+    fi
+    if ! generate_plugin_list; then
+        log_error "插件清单生成失败，终止全量备份"
+        update_status "failed" "100" "插件清单生成失败"
+        log_audit "full_backup" "failed" "插件清单生成失败"
+        cleanup_temp
+        return 1
+    fi
     
     update_status "running" "50" "备份插件本体..."
-    backup_plugin_binaries
+    if ! backup_plugin_binaries; then
+        log_error "插件本体备份失败，终止全量备份"
+        update_status "failed" "100" "插件本体备份失败（可能有软件包下载失败）"
+        log_audit "full_backup" "failed" "插件本体备份失败"
+        cleanup_temp
+        return 1
+    fi
     
     update_status "running" "70" "生成备份包..."
     
@@ -1515,8 +1888,18 @@ do_full_backup() {
         
         # 生成校验和
         update_status "running" "80" "生成校验和..."
-        local checksum=$(calculate_checksum "$local_file" "md5")
-        echo "$checksum  $(basename "$local_file")" > "${local_file}.md5"
+        local checksum
+        checksum=$(calculate_checksum "$local_file" "md5") || true
+        if [ -z "$checksum" ]; then
+            log_error "MD5 校验和生成失败，终止全量备份"
+            update_status "failed" "100" "校验和生成失败"
+            log_audit "full_backup" "failed" "校验和生成失败"
+            rm -f "$local_file"
+            cleanup_temp
+            return 1
+        fi
+        printf '%s  %s\n' "$checksum" "$(basename "$local_file")" > "${local_file}.md5"
+        chmod 600 "${local_file}.md5" 2>/dev/null || true
         log_info "MD5校验和: $checksum"
         
         update_status "running" "85" "上传到坚果云..."
@@ -1538,10 +1921,10 @@ do_full_backup() {
             
             # 清理云端旧备份
             update_status "running" "95" "清理旧备份..."
-            cleanup_remote_backups "full" "$MAX_REMOTE_BACKUPS"
+            cleanup_remote_backups "full" "$MAX_REMOTE_BACKUPS" || log_warning "云端旧备份清理失败，不影响本次备份"
             
             # 清理本地旧备份
-            cleanup_local_backups "full"
+            cleanup_local_backups "full" || log_warning "本地旧备份清理失败，不影响本次备份"
             
             cleanup_temp
             
@@ -1588,24 +1971,35 @@ do_full_backup() {
 # 清理本地旧备份
 cleanup_local_backups() {
     local type="$1"
-    
-    log_info "清理本地${type}旧备份，保留最近 $MAX_LOCAL_BACKUPS 个"
-    
+    local max_count="${MAX_LOCAL_BACKUPS:-0}"
+
+    case "$max_count" in
+        ''|*[!0-9]*) max_count=0 ;;
+    esac
+
+    log_info "清理本地${type}旧备份，保留最近 $max_count 个"
+
     local count=0
-    local tmp_list="/tmp/jgy_local_cleanup_$$"
-    
-    ls -t "$LOCAL_BACKUP_DIR"/${type}_*.tar.gz 2>/dev/null > "$tmp_list"
-    
-    while read -r file; do
-        [ -z "$file" ] && continue
+    local tmp_list
+    tmp_list=$(mktemp /tmp/jgy_local_cleanup.XXXXXX 2>/dev/null) || return 1
+
+    # 空目录时 ls 会返回 2；在 set -e 下会直接杀掉备份流程。
+    # find 无匹配时返回 0，且按文件名倒序即可对应时间戳倒序。
+    find "$LOCAL_BACKUP_DIR" -maxdepth 1 -type f -name "${type}_*.tar.gz" -print 2>/dev/null |
+        sort -r > "$tmp_list" || true
+
+    local file
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
         count=$((count + 1))
-        if [ "$count" -gt "$MAX_LOCAL_BACKUPS" ]; then
+        if [ "$count" -gt "$max_count" ]; then
             rm -f "$file"
             rm -f "${file}.md5"
             log_info "删除旧备份: $(basename "$file")"
         fi
     done < "$tmp_list"
     rm -f "$tmp_list"
+    return 0
 }
 
 # ==================== 恢复功能 ====================
@@ -1619,18 +2013,26 @@ validate_tar_safe() {
     [ -f "$archive" ] || return 1
     list=$(mktemp /tmp/jgy-tar-list.XXXXXX 2>/dev/null) || return 1
 
-    if ! tar tzf "$archive" > "$list" 2>/dev/null; then
+    if ! tar tvzf "$archive" > "$list" 2>/dev/null; then
         rm -f "$list"
         return 1
     fi
 
-    if grep -qE '(^/|(^|/)\.\.(/|$))' "$list"; then
+    # 拒绝绝对路径和 ..
+    if grep -qE '(^| )/|(^|/)\.\.(/|$)' "$list"; then
         rm -f "$list"
         return 1
+    fi
+
+    # 只允许普通文件和目录。符号链接、硬链接、块/字符设备、FIFO、socket
+    # 都可能在解压时写到目标目录之外或产生设备节点。
+    if awk 'NF { t = substr($1, 1, 1); if (t != "-" && t != "d") exit 1 }' "$list"; then
+        rm -f "$list"
+        return 0
     fi
 
     rm -f "$list"
-    return 0
+    return 1
 }
 
 # 创建当前配置快照
@@ -1642,6 +2044,7 @@ create_snapshot() {
     
     mkdir -p "$SNAPSHOT_DIR"
     mkdir -p "$SNAPSHOT_STORAGE_DIR"
+    chmod 700 "$SNAPSHOT_STORAGE_DIR" 2>/dev/null || true
     
     # 备份整个 /etc 目录（排除运行时生成的文件）。
     # 和 backup_system_config 一样使用 -C / + 相对路径，否则 exclude 不生效。
@@ -1660,6 +2063,7 @@ create_snapshot() {
         --exclude='etc/config/luci*' \
         --exclude='etc/jianguoyun-backup/local/*' \
         --exclude='etc/jianguoyun-backup/snapshots/*' \
+        --exclude='etc/jianguoyun-backup/config_backup_*.tar.gz' \
         --exclude='etc/jianguoyun-backup/*.log' \
         etc 2>/dev/null; then
         cd /
@@ -1668,8 +2072,8 @@ create_snapshot() {
         if [ -s "$snapshot_file" ]; then
             local size=$(du -h "$snapshot_file" | awk '{print $1}')
             log_success "配置快照已保存: $snapshot_file (大小: $size)"
-            # 清理旧快照
-            cleanup_snapshots
+            # 清理旧快照；清理失败不能让已经成功的快照变成恢复失败
+            cleanup_snapshots || log_warning "旧快照清理失败，不影响本次快照"
             log_info "提示：如需回滚，可手动解压此文件到 / 目录"
             return 0
         else
@@ -1695,35 +2099,58 @@ cleanup_snapshots() {
     if [ ! -d "$SNAPSHOT_STORAGE_DIR" ]; then
         return 0
     fi
-    
-    log_info "清理旧快照，保留最近 $MAX_SNAPSHOTS 个"
-    
+
+    local max_count="${MAX_SNAPSHOTS:-5}"
+    case "$max_count" in
+        ''|*[!0-9]*) max_count=5 ;;
+    esac
+
+    log_info "清理旧快照，保留最近 $max_count 个"
+
     local count=0
-    local tmp_list="/tmp/jgy_snap_cleanup_$$"
-    
-    ls -t "$SNAPSHOT_STORAGE_DIR"/snapshot_*.tar.gz 2>/dev/null > "$tmp_list"
-    
-    while read -r file; do
-        [ -z "$file" ] && continue
+    local tmp_list
+    tmp_list=$(mktemp /tmp/jgy_snap_cleanup.XXXXXX 2>/dev/null) || return 1
+
+    find "$SNAPSHOT_STORAGE_DIR" -maxdepth 1 -type f -name 'snapshot_*.tar.gz' -print 2>/dev/null |
+        sort -r > "$tmp_list" || true
+
+    local file
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
         count=$((count + 1))
-        if [ "$count" -gt "$MAX_SNAPSHOTS" ]; then
+        if [ "$count" -gt "$max_count" ]; then
             rm -f "$file"
             log_info "删除旧快照: $(basename "$file")"
         fi
     done < "$tmp_list"
     rm -f "$tmp_list"
-    
+
     return 0
 }
 list_remote_backups() {
     read_config
-    
+
+    local rc=0
+    local out
+
     echo "=== 轻量备份 ==="
-    webdav_list "${REMOTE_ROOT}/light" 2>/dev/null || echo "无法获取轻量备份列表"
-    
+    if out=$(webdav_list "${REMOTE_ROOT}/light" 2>/dev/null); then
+        printf '%s\n' "$out" | grep '\.tar\.gz$' || true
+    else
+        echo "无法获取轻量备份列表"
+        rc=1
+    fi
+
     echo ""
     echo "=== 全量备份 ==="
-    webdav_list "${REMOTE_ROOT}/full" 2>/dev/null || echo "无法获取全量备份列表"
+    if out=$(webdav_list "${REMOTE_ROOT}/full" 2>/dev/null); then
+        printf '%s\n' "$out" | grep '\.tar\.gz$' || true
+    else
+        echo "无法获取全量备份列表"
+        rc=1
+    fi
+
+    return "$rc"
 }
 
 # 下载备份文件
@@ -1747,7 +2174,13 @@ download_backup() {
     fi
     
     read_config
-    
+
+    mkdir -p "$LOCAL_BACKUP_DIR" 2>/dev/null || {
+        echo "错误：无法创建本地下载目录"
+        return 1
+    }
+    chmod 700 "$LOCAL_BACKUP_DIR" 2>/dev/null || true
+
     local remote_path="${REMOTE_ROOT}/${type}/${filename}"
     local local_file="$LOCAL_BACKUP_DIR/download_${filename}"
     
@@ -1793,13 +2226,29 @@ restore_system_config() {
             --exclude='etc/modules.d/*' \
             --exclude='etc/hotplug.d/*' \
             --exclude='etc/config/luci*' \
+            --exclude='etc/passwd' \
+            --exclude='etc/passwd-*' \
+            --exclude='etc/shadow' \
+            --exclude='etc/shadow-*' \
+            --exclude='etc/group' \
+            --exclude='etc/group-*' \
+            --exclude='etc/gshadow' \
+            --exclude='etc/gshadow-*' \
+            --exclude='etc/dropbear/*' \
+            --exclude='etc/ssh/*' \
+            --exclude='etc/config/jianguoyun-backup' \
             --exclude='etc/jianguoyun-backup/local/*' \
             --exclude='etc/jianguoyun-backup/snapshots/*' \
+            --exclude='etc/jianguoyun-backup/config_backup_*.tar.gz' \
             --exclude='etc/jianguoyun-backup/*.log' \
             -xzf "$backup_dir/system_config/etc_backup.tar.gz" 2>/dev/null; then
+            # 提交 UCI 变更；commit 失败不能假装恢复成功。
+            if ! uci commit 2>/dev/null; then
+                log_error "系统配置已解压，但 uci commit 失败"
+                return 1
+            fi
             log_success "系统配置恢复成功"
-            # 提交UCI变更
-            uci commit 2>/dev/null
+            log_warning "已跳过登录/SSH/当前 WebDAV 配置，避免跨设备恢复后锁死登录"
             return 0
         else
             log_error "系统配置恢复失败"
@@ -1832,20 +2281,32 @@ restore_plugin_config() {
 # 恢复所有插件的UCI配置
 restore_plugin_config_all() {
     local backup_dir="$1"
-    
+
     log_info "恢复所有插件UCI配置"
-    
+
     if [ -d "$backup_dir/plugin_data/configs" ]; then
+        local failed=0
+        local cfg
         for cfg in "$backup_dir/plugin_data/configs"/*; do
             [ -f "$cfg" ] || continue
             case "$(basename "$cfg")" in
                 luci*) continue ;;
+                jianguoyun-backup) continue ;;
             esac
-            cp -a "$cfg" /etc/config/ 2>/dev/null
+            if ! cp -a "$cfg" /etc/config/ 2>/dev/null; then
+                log_error "恢复 UCI 配置失败: $(basename "$cfg")"
+                failed=1
+            fi
         done
-        uci commit 2>/dev/null
-        log_info "UCI配置恢复完成"
-        return 0
+        if ! uci commit 2>/dev/null; then
+            log_error "恢复 UCI 配置后 uci commit 失败"
+            failed=1
+        fi
+        if [ "$failed" -eq 0 ]; then
+            log_info "UCI配置恢复完成"
+            return 0
+        fi
+        return 1
     else
         log_warning "备份包中没有插件配置"
         return 1
@@ -1856,19 +2317,30 @@ restore_plugin_config_all() {
 restore_single_plugin_config() {
     local backup_dir="$1"
     local plugin_name="$2"
-    
-    # 验证插件名，防止路径遍历
+
     if ! validate_filename "$plugin_name"; then
         log_error "无效的插件名: $plugin_name"
         return 1
     fi
-    
+
+    # 当前 WebDAV 配置不能从旧备份覆盖，否则恢复后可能直接失去云端连接。
+    if [ "$plugin_name" = "jianguoyun-backup" ]; then
+        log_warning "跳过当前 WebDAV 配置: jianguoyun-backup"
+        return 0
+    fi
+
     log_info "恢复插件配置: $plugin_name"
-    
+
     local config_file="$backup_dir/plugin_data/configs/$plugin_name"
     if [ -f "$config_file" ]; then
-        cp -a "$config_file" /etc/config/ 2>/dev/null
-        uci commit "$plugin_name" 2>/dev/null
+        if ! cp -a "$config_file" /etc/config/ 2>/dev/null; then
+            log_error "恢复插件配置失败: $plugin_name"
+            return 1
+        fi
+        if ! uci commit "$plugin_name" 2>/dev/null; then
+            log_error "提交插件配置失败: $plugin_name"
+            return 1
+        fi
         log_info "插件配置恢复完成: $plugin_name"
         return 0
     else
@@ -1880,23 +2352,43 @@ restore_single_plugin_config() {
 # 恢复所有插件的数据目录
 restore_plugin_appdata_all() {
     local backup_dir="$1"
-    
+
     log_info "恢复所有插件数据目录"
-    
+
     if [ -d "$backup_dir/plugin_data/app_data" ]; then
         local count=0
+        local failed=0
+        local app_dir app_name target_dir
         for app_dir in "$backup_dir/plugin_data/app_data"/*; do
-            if [ -d "$app_dir" ]; then
-                local app_name=$(basename "$app_dir")
-                local target_dir="/etc/$app_name"
-                mkdir -p "$target_dir"
-                cp -a "$app_dir"/* "$target_dir/" 2>/dev/null
-                log_info "恢复插件数据: $app_name"
-                count=$((count + 1))
+            [ -d "$app_dir" ] || continue
+            app_name=$(basename "$app_dir")
+            if ! is_allowed_appdata_name "$app_name"; then
+                log_warning "跳过未在允许列表中的插件数据目录: $app_name"
+                continue
             fi
+            target_dir="/etc/$app_name"
+            if [ -L "$target_dir" ]; then
+                log_error "目标目录是符号链接，拒绝恢复: $target_dir"
+                failed=1
+                continue
+            fi
+            if ! mkdir -p "$target_dir" 2>/dev/null; then
+                log_error "创建插件数据目录失败: $target_dir"
+                failed=1
+                continue
+            fi
+            # 用 dir/. 复制，包含隐藏文件；cp -a dir/* 会漏掉 . 开头的文件。
+            if ! cp -a "$app_dir"/. "$target_dir/" 2>/dev/null; then
+                log_error "恢复插件数据失败: $app_name"
+                failed=1
+                continue
+            fi
+            log_info "恢复插件数据: $app_name"
+            count=$((count + 1))
         done
-        log_info "插件数据恢复完成，共 $count 个"
-        return 0
+        log_info "插件数据恢复完成，成功 $count 个"
+        [ "$failed" -eq 0 ] && return 0
+        return 1
     else
         # 备份包里没有插件数据目录是正常情况（没有安装这些插件），
         # 不应让整个恢复被判定为失败。
@@ -1909,20 +2401,33 @@ restore_plugin_appdata_all() {
 restore_single_plugin_appdata() {
     local backup_dir="$1"
     local plugin_name="$2"
-    
-    # 验证插件名，防止路径遍历
+
     if ! validate_filename "$plugin_name"; then
         log_error "无效的插件名: $plugin_name"
         return 1
     fi
-    
+    if ! is_allowed_appdata_name "$plugin_name"; then
+        log_error "不允许恢复到该目录: /etc/$plugin_name"
+        return 1
+    fi
+
     log_info "恢复插件数据: $plugin_name"
-    
+
     local app_dir="$backup_dir/plugin_data/app_data/$plugin_name"
     if [ -d "$app_dir" ]; then
         local target_dir="/etc/$plugin_name"
-        mkdir -p "$target_dir"
-        cp -a "$app_dir"/* "$target_dir/" 2>/dev/null
+        if [ -L "$target_dir" ]; then
+            log_error "目标目录是符号链接，拒绝恢复: $target_dir"
+            return 1
+        fi
+        if ! mkdir -p "$target_dir" 2>/dev/null; then
+            log_error "创建插件数据目录失败: $target_dir"
+            return 1
+        fi
+        if ! cp -a "$app_dir"/. "$target_dir/" 2>/dev/null; then
+            log_error "恢复插件数据失败: $plugin_name"
+            return 1
+        fi
         log_info "插件数据恢复完成: $plugin_name"
         return 0
     else
@@ -1938,8 +2443,9 @@ reinstall_plugins_only() {
     log_info "仅重装插件，不恢复配置"
     
     if [ ! -f "$backup_dir/plugin_data/plugin_list.txt" ]; then
-        log_error "插件清单文件不存在"
-        return 1
+        # 轻量备份本来就没有插件清单，不应把“没有可装插件”当成恢复失败。
+        log_warning "备份包中没有插件清单，跳过插件重装"
+        return 0
     fi
     
     if ! reinstall_plugins "$backup_dir"; then
@@ -2007,15 +2513,12 @@ do_restore_custom() {
     local opt_appdata="none"  # none, all, 或插件列表
     local opt_reinstall=0
     
-    # 提取每个选项的值
-    local val_system=$(echo "$options" | tr ',' '
-' | grep "^system=" | cut -d'=' -f2)
-    local val_config=$(echo "$options" | tr ',' '
-' | grep "^config=" | cut -d'=' -f2)
-    local val_appdata=$(echo "$options" | tr ',' '
-' | grep "^appdata=" | cut -d'=' -f2)
-    local val_reinstall=$(echo "$options" | tr ',' '
-' | grep "^reinstall=" | cut -d'=' -f2)
+    # 提取每个选项的值。缺项时 grep 返回 1，不能让它触发 set -e。
+    local val_system val_config val_appdata val_reinstall
+    val_system=$(echo "$options" | tr ',' '\n' | grep "^system=" | cut -d'=' -f2 || true)
+    val_config=$(echo "$options" | tr ',' '\n' | grep "^config=" | cut -d'=' -f2 || true)
+    val_appdata=$(echo "$options" | tr ',' '\n' | grep "^appdata=" | cut -d'=' -f2 || true)
+    val_reinstall=$(echo "$options" | tr ',' '\n' | grep "^reinstall=" | cut -d'=' -f2 || true)
     
     [ "$val_system" = "1" ] && opt_system=1
     [ -n "$val_config" ] && opt_config="$val_config"
@@ -2157,16 +2660,25 @@ reinstall_plugins() {
     
     # 更新软件包列表
     log_info "更新软件包列表..."
-    update_package_index
+    if ! update_package_index; then
+        log_warning "软件包索引更新失败，继续尝试用现有索引安装"
+    fi
     
     local success=0
     local failed=0
     local total=0
     
     while IFS= read -r line; do
-        local pkg=$(echo "$line" | awk '{print $1}')
+        local pkg
+        pkg=$(echo "$line" | awk '{print $1}')
         [ -z "$pkg" ] && continue
-        
+
+        # 旧备份的 plugin_list.txt 可能包含核心包，不能在这里重装内核/基础包。
+        if is_core_package "$pkg"; then
+            log_warning "跳过核心包: $pkg"
+            continue
+        fi
+
         # 检查是否已安装
         if is_package_installed "$pkg"; then
             continue
@@ -2197,11 +2709,14 @@ offline_install_plugins() {
     log_info "离线安装插件（全量恢复）"
     
     if [ ! -d "$backup_dir/plugin_bin/packages" ]; then
-        log_error "插件安装包目录不存在"
-        return 1
+        log_warning "备份包中没有插件安装包目录，跳过离线安装"
+        return 0
     fi
     
-    detect_package_manager
+    if ! detect_package_manager; then
+        log_error "未识别包管理器，无法离线安装插件"
+        return 1
+    fi
     
     local success=0
     local failed=0
@@ -2230,10 +2745,11 @@ offline_install_plugins() {
     if [ "$has_current" -eq 0 ]; then
         if [ "$has_other" -eq 1 ]; then
             log_error "备份包是 .${other_ext} 格式，与当前 ${pkg_ext} 包管理器不兼容，请用对应固件版本的备份恢复"
-        else
-            log_error "备份包中没有离线安装包"
+            return 1
         fi
-        return 1
+        # 没有插件包（例如系统只有核心包）是正常情况，配置恢复成功即可。
+        log_warning "备份包中没有离线安装包，跳过插件安装"
+        return 0
     fi
 
     if [ "$PKG_MANAGER" = "apk" ]; then
@@ -2296,7 +2812,9 @@ list_plugins_cmd() {
     
     # 创建临时目录
     local tmp_dir="/tmp/jianguoyun_list_$$"
+    rm -rf "$tmp_dir"
     mkdir -p "$tmp_dir"
+    chmod 700 "$tmp_dir" 2>/dev/null || true
     
     # 远程路径
     local remote_path
@@ -2386,9 +2904,14 @@ do_restore() {
     read_config
     local restore_failed=0
     
-    # 恢复前创建快照（无论什么模式都创建）
+    # 恢复前创建快照（无论什么模式都创建）。快照失败时不继续做破坏性恢复。
     update_status "running" "10" "创建配置快照..."
-    create_snapshot || log_warning "快照创建失败，继续恢复（无回滚）"
+    if ! create_snapshot; then
+        log_error "配置快照创建失败，终止恢复以避免无法回滚"
+        update_status "failed" "100" "配置快照创建失败"
+        log_audit "restore" "failed" "配置快照创建失败"
+        return 1
+    fi
     
     # 下载备份文件
     local remote_path="${REMOTE_ROOT}/${type}/${filename}"
@@ -2613,31 +3136,46 @@ $minute $hour $FULL_DAY_MONTH * * /usr/bin/jianguoyun-backup.sh full_backup"
         log_info "定时任务写入成功"
     else
         log_error "定时任务写入失败，请检查crontab权限"
+        return 1
     fi
-    
+
     # 重启cron服务
     /etc/init.d/cron restart 2>/dev/null || log_warning "cron服务重启失败，定时任务可能不立即生效"
-    
+
     log_info "定时任务设置完成"
     return 0
 }
 
 # ==================== 配置导入导出 ====================
 
+# 导出 JSON 前转义字符串，避免 URL/路径里出现引号或反斜杠时生成坏 JSON。
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' -e 's/\r/\\r/g'
+}
+
 # 导出配置为JSON
 export_config() {
     read_config
-    
+
+    local e_url e_user e_pass e_root e_storage
+    e_url=$(json_escape "$WEBDAV_URL")
+    e_user=$(json_escape "$WEBDAV_USER")
+    e_pass=$(json_escape "$WEBDAV_PASS_ENC")
+    e_root=$(json_escape "$REMOTE_ROOT")
+    e_storage=$(json_escape "$BACKUP_STORAGE")
+
     cat << EOF
 {
-  "webdav_url": "$WEBDAV_URL",
-  "username": "$WEBDAV_USER",
-  "password": "$WEBDAV_PASS_ENC",
-  "remote_root": "$REMOTE_ROOT",
+  "webdav_url": "$e_url",
+  "username": "$e_user",
+  "password": "$e_pass",
+  "remote_root": "$e_root",
   "max_remote_backups": "$MAX_REMOTE_BACKUPS",
   "max_local_backups": "$MAX_LOCAL_BACKUPS",
-  "backup_storage": "$BACKUP_STORAGE",
+  "backup_storage": "$e_storage",
   "keep_local_backup": "$KEEP_LOCAL",
+  "tls_insecure": "$TLS_INSECURE",
+  "full_backup_scope": "$FULL_BACKUP_SCOPE",
   "light_backup": {
     "enabled": "$LIGHT_ENABLED",
     "schedule": "$LIGHT_SCHEDULE",
@@ -2655,8 +3193,9 @@ export_config() {
   "export_time": "$(date '+%Y-%m-%d %H:%M:%S')"
 }
 EOF
-    
+
     log_audit "export_config" "success" "配置已导出"
+    return 0
 }
 
 # 验证导入文件的基本合法性
@@ -2729,6 +3268,18 @@ _validate_import_values() {
         fi
     fi
     
+    # 远程根目录：拒绝路径穿越
+    if [ -n "$_imp_remote_root" ]; then
+        case "$_imp_remote_root" in
+            *..*)
+                echo "警告：远程目录包含 ..，已跳过"
+                log_warning "配置导入：远程目录包含 ..，已跳过"
+                _imp_remote_root=""
+                has_warning=1
+                ;;
+        esac
+    fi
+
     # 数字范围：云端保留数量
     if [ -n "$_imp_max_remote" ]; then
         if ! echo "$_imp_max_remote" | grep -qE '^[0-9]+$' \
@@ -2766,6 +3317,38 @@ _validate_import_values() {
         esac
     fi
     
+    # 布尔开关
+    if [ -n "$_imp_keep_local" ]; then
+        case "$_imp_keep_local" in
+            0|1) ;;
+            *)
+                echo "警告：keep_local_backup 无效，已跳过"
+                log_warning "配置导入：keep_local_backup 无效，已跳过"
+                _imp_keep_local=""
+                has_warning=1
+                ;;
+        esac
+    fi
+    if [ -n "$_imp_tls_insecure" ]; then
+        case "$_imp_tls_insecure" in
+            0|1) ;;
+            *)
+                echo "警告：tls_insecure 无效，已跳过"
+                log_warning "配置导入：tls_insecure 无效，已跳过"
+                _imp_tls_insecure=""
+                has_warning=1
+                ;;
+        esac
+    fi
+    if [ -n "$_imp_full_scope" ]; then
+        if ! validate_backup_scope "$_imp_full_scope"; then
+            echo "警告：full_backup_scope 无效，已跳过"
+            log_warning "配置导入：full_backup_scope 无效，已跳过"
+            _imp_full_scope=""
+            has_warning=1
+        fi
+    fi
+
     # 时间格式验证
     if [ -n "$_imp_light_time" ]; then
         if ! validate_time_format "$_imp_light_time"; then
@@ -2783,7 +3366,57 @@ _validate_import_values() {
             has_warning=1
         fi
     fi
-    
+
+    # 周/月日期范围
+    if [ -n "$_imp_light_day" ] && ! validate_uint_range "$_imp_light_day" 0 6; then
+        echo "警告：轻量备份周几无效，已跳过"
+        log_warning "配置导入：轻量备份周几无效，已跳过"
+        _imp_light_day=""
+        has_warning=1
+    fi
+    if [ -n "$_imp_full_day" ] && ! validate_uint_range "$_imp_full_day" 0 6; then
+        echo "警告：全量备份周几无效，已跳过"
+        log_warning "配置导入：全量备份周几无效，已跳过"
+        _imp_full_day=""
+        has_warning=1
+    fi
+    if [ -n "$_imp_light_day_month" ] && ! validate_uint_range "$_imp_light_day_month" 1 31; then
+        echo "警告：轻量备份日期无效，已跳过"
+        log_warning "配置导入：轻量备份日期无效，已跳过"
+        _imp_light_day_month=""
+        has_warning=1
+    fi
+    if [ -n "$_imp_full_day_month" ] && ! validate_uint_range "$_imp_full_day_month" 1 31; then
+        echo "警告：全量备份日期无效，已跳过"
+        log_warning "配置导入：全量备份日期无效，已跳过"
+        _imp_full_day_month=""
+        has_warning=1
+    fi
+
+    # 备份启用开关
+    if [ -n "$_imp_light_enabled" ]; then
+        case "$_imp_light_enabled" in
+            0|1) ;;
+            *)
+                echo "警告：轻量备份启用值无效，已跳过"
+                log_warning "配置导入：轻量备份启用值无效，已跳过"
+                _imp_light_enabled=""
+                has_warning=1
+                ;;
+        esac
+    fi
+    if [ -n "$_imp_full_enabled" ]; then
+        case "$_imp_full_enabled" in
+            0|1) ;;
+            *)
+                echo "警告：全量备份启用值无效，已跳过"
+                log_warning "配置导入：全量备份启用值无效，已跳过"
+                _imp_full_enabled=""
+                has_warning=1
+                ;;
+        esac
+    fi
+
     # 备份周期验证
     if [ -n "$_imp_light_schedule" ]; then
         case "$_imp_light_schedule" in
@@ -2813,30 +3446,38 @@ _validate_import_values() {
 
 # 应用验证后的配置到 UCI（通过全局变量传递）
 _apply_imported_config() {
-    # 全局配置
-    [ -n "$_imp_webdav_url" ] && uci set jianguoyun-backup.global.webdav_url="$_imp_webdav_url"
-    [ -n "$_imp_username" ] && uci set jianguoyun-backup.global.username="$_imp_username"
-    [ -n "$_imp_remote_root" ] && uci set jianguoyun-backup.global.remote_root="$_imp_remote_root"
-    [ -n "$_imp_max_remote" ] && uci set jianguoyun-backup.global.max_remote_backups="$_imp_max_remote"
-    [ -n "$_imp_max_local" ] && uci set jianguoyun-backup.global.max_local_backups="$_imp_max_local"
-    [ -n "$_imp_backup_storage" ] && uci set jianguoyun-backup.global.backup_storage="$_imp_backup_storage"
-    [ -n "$_imp_keep_local" ] && uci set jianguoyun-backup.global.keep_local_backup="$_imp_keep_local"
-    
+    # 凭据：密码字段是 encrypt_password 后的值，导入时原样写回，
+    # 不再像旧版那样完全忽略 password。
+    [ -n "$_imp_webdav_url" ] && uci set jianguoyun-backup.global.webdav_url="$_imp_webdav_url" || true
+    [ -n "$_imp_username" ] && uci set jianguoyun-backup.global.username="$_imp_username" || true
+    [ -n "$_imp_password" ] && uci set jianguoyun-backup.global.password="$_imp_password" || true
+    [ -n "$_imp_remote_root" ] && uci set jianguoyun-backup.global.remote_root="$_imp_remote_root" || true
+    [ -n "$_imp_max_remote" ] && uci set jianguoyun-backup.global.max_remote_backups="$_imp_max_remote" || true
+    [ -n "$_imp_max_local" ] && uci set jianguoyun-backup.global.max_local_backups="$_imp_max_local" || true
+    [ -n "$_imp_backup_storage" ] && uci set jianguoyun-backup.global.backup_storage="$_imp_backup_storage" || true
+    [ -n "$_imp_keep_local" ] && uci set jianguoyun-backup.global.keep_local_backup="$_imp_keep_local" || true
+    [ -n "$_imp_tls_insecure" ] && uci set jianguoyun-backup.global.tls_insecure="$_imp_tls_insecure" || true
+    [ -n "$_imp_full_scope" ] && uci set jianguoyun-backup.global.full_backup_scope="$_imp_full_scope" || true
+
     # 轻量备份配置
-    [ -n "$_imp_light_enabled" ] && uci set jianguoyun-backup.light_backup.enabled="$_imp_light_enabled"
-    [ -n "$_imp_light_schedule" ] && uci set jianguoyun-backup.light_backup.schedule="$_imp_light_schedule"
-    [ -n "$_imp_light_time" ] && uci set jianguoyun-backup.light_backup.time="$_imp_light_time"
-    [ -n "$_imp_light_day" ] && uci set jianguoyun-backup.light_backup.day="$_imp_light_day"
-    [ -n "$_imp_light_day_month" ] && uci set jianguoyun-backup.light_backup.day_month="$_imp_light_day_month"
-    
+    [ -n "$_imp_light_enabled" ] && uci set jianguoyun-backup.light_backup.enabled="$_imp_light_enabled" || true
+    [ -n "$_imp_light_schedule" ] && uci set jianguoyun-backup.light_backup.schedule="$_imp_light_schedule" || true
+    [ -n "$_imp_light_time" ] && uci set jianguoyun-backup.light_backup.time="$_imp_light_time" || true
+    [ -n "$_imp_light_day" ] && uci set jianguoyun-backup.light_backup.day="$_imp_light_day" || true
+    [ -n "$_imp_light_day_month" ] && uci set jianguoyun-backup.light_backup.day_month="$_imp_light_day_month" || true
+
     # 全量备份配置
-    [ -n "$_imp_full_enabled" ] && uci set jianguoyun-backup.full_backup.enabled="$_imp_full_enabled"
-    [ -n "$_imp_full_schedule" ] && uci set jianguoyun-backup.full_backup.schedule="$_imp_full_schedule"
-    [ -n "$_imp_full_time" ] && uci set jianguoyun-backup.full_backup.time="$_imp_full_time"
-    [ -n "$_imp_full_day" ] && uci set jianguoyun-backup.full_backup.day="$_imp_full_day"
-    [ -n "$_imp_full_day_month" ] && uci set jianguoyun-backup.full_backup.day_month="$_imp_full_day_month"
-    
-    uci commit jianguoyun-backup
+    [ -n "$_imp_full_enabled" ] && uci set jianguoyun-backup.full_backup.enabled="$_imp_full_enabled" || true
+    [ -n "$_imp_full_schedule" ] && uci set jianguoyun-backup.full_backup.schedule="$_imp_full_schedule" || true
+    [ -n "$_imp_full_time" ] && uci set jianguoyun-backup.full_backup.time="$_imp_full_time" || true
+    [ -n "$_imp_full_day" ] && uci set jianguoyun-backup.full_backup.day="$_imp_full_day" || true
+    [ -n "$_imp_full_day_month" ] && uci set jianguoyun-backup.full_backup.day_month="$_imp_full_day_month" || true
+
+    if ! uci commit jianguoyun-backup 2>/dev/null; then
+        log_error "配置应用到 UCI 后提交失败"
+        return 1
+    fi
+    return 0
 }
 
 # 导入配置
@@ -2849,60 +3490,123 @@ import_config() {
     _validate_import_file "$config_file" || return 1
     
     # 步骤2：备份当前配置（导入失败可恢复）
+    mkdir -p /etc/jianguoyun-backup 2>/dev/null || true
+    chmod 700 /etc/jianguoyun-backup 2>/dev/null || true
     local backup_file="/etc/jianguoyun-backup/config_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
     if [ -f "$CONFIG_FILE" ]; then
         if tar -czf "$backup_file" -C /etc/config jianguoyun-backup 2>/dev/null; then
+            chmod 600 "$backup_file" 2>/dev/null || true
             log_info "已备份当前配置到: $(basename "$backup_file")"
         else
             log_warning "配置备份失败，继续导入"
+            rm -f "$backup_file"
         fi
     fi
+
+    # 配置文件备份保留最近 5 个，避免反复导入把 /etc 塞满。
+    local old_backup
+    local backup_count=0
+    while IFS= read -r old_backup; do
+        [ -n "$old_backup" ] || continue
+        backup_count=$((backup_count + 1))
+        if [ "$backup_count" -gt 5 ]; then
+            rm -f "$old_backup"
+        fi
+    done << EOF
+$(find /etc/jianguoyun-backup -maxdepth 1 -type f -name 'config_backup_*.tar.gz' -print 2>/dev/null | sort -r)
+EOF
     
     # 步骤3：解析 JSON 配置
-    # 基础配置
-    _imp_webdav_url=$(grep '"webdav_url"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_username=$(grep '"username"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_remote_root=$(grep '"remote_root"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_max_remote=$(grep '"max_remote_backups"' "$config_file" | sed 's/.*: *"?\([0-9]*\)"?.*/\1/')
-    _imp_max_local=$(grep '"max_local_backups"' "$config_file" | sed 's/.*: *"?\([0-9]*\)"?.*/\1/')
-    _imp_backup_storage=$(grep '"backup_storage"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_keep_local=$(grep '"keep_local_backup"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/')
-    
-    # 提取嵌套对象内容
-    local light_section=$(sed -n '/"light_backup": {/,/},/p' "$config_file" | sed '1d;$d')
-    local full_section=$(sed -n '/"full_backup": {/,/},/p' "$config_file" | sed '1d;$d')
-    [ -z "$light_section" ] && light_section=$(grep -A20 '"light_backup"' "$config_file")
-    [ -z "$full_section" ] && full_section=$(grep -A20 '"full_backup"' "$config_file")
-    
-    # 解析轻量备份配置
-    _imp_light_enabled=$(echo "$light_section" | grep '"enabled"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_light_schedule=$(echo "$light_section" | grep '"schedule"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_light_time=$(echo "$light_section" | grep '"time"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_light_day=$(echo "$light_section" | grep '"day"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_light_day_month=$(echo "$light_section" | grep '"day_month"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    
-    # 解析全量备份配置
-    _imp_full_enabled=$(echo "$full_section" | grep '"enabled"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_full_schedule=$(echo "$full_section" | grep '"schedule"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_full_time=$(echo "$full_section" | grep '"time"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_full_day=$(echo "$full_section" | grep '"day"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-    _imp_full_day_month=$(echo "$full_section" | grep '"day_month"' | sed 's/.*: *"\([^"]*\)".*/\1/')
+    # 优先用 jsonfilter（OpenWrt 自带，能正确处理转义引号/反斜杠）；
+    # 没有 jsonfilter 时回退到旧的 grep/sed 解析。
+    if command -v jsonfilter >/dev/null 2>&1; then
+        _imp_webdav_url=$(jsonfilter -i "$config_file" -e '@.webdav_url' 2>/dev/null || true)
+        _imp_username=$(jsonfilter -i "$config_file" -e '@.username' 2>/dev/null || true)
+        _imp_password=$(jsonfilter -i "$config_file" -e '@.password' 2>/dev/null || true)
+        _imp_remote_root=$(jsonfilter -i "$config_file" -e '@.remote_root' 2>/dev/null || true)
+        _imp_max_remote=$(jsonfilter -i "$config_file" -e '@.max_remote_backups' 2>/dev/null || true)
+        _imp_max_local=$(jsonfilter -i "$config_file" -e '@.max_local_backups' 2>/dev/null || true)
+        _imp_backup_storage=$(jsonfilter -i "$config_file" -e '@.backup_storage' 2>/dev/null || true)
+        _imp_keep_local=$(jsonfilter -i "$config_file" -e '@.keep_local_backup' 2>/dev/null || true)
+        _imp_tls_insecure=$(jsonfilter -i "$config_file" -e '@.tls_insecure' 2>/dev/null || true)
+        _imp_full_scope=$(jsonfilter -i "$config_file" -e '@.full_backup_scope' 2>/dev/null || true)
+
+        _imp_light_enabled=$(jsonfilter -i "$config_file" -e '@.light_backup.enabled' 2>/dev/null || true)
+        _imp_light_schedule=$(jsonfilter -i "$config_file" -e '@.light_backup.schedule' 2>/dev/null || true)
+        _imp_light_time=$(jsonfilter -i "$config_file" -e '@.light_backup.time' 2>/dev/null || true)
+        _imp_light_day=$(jsonfilter -i "$config_file" -e '@.light_backup.day' 2>/dev/null || true)
+        _imp_light_day_month=$(jsonfilter -i "$config_file" -e '@.light_backup.day_month' 2>/dev/null || true)
+
+        _imp_full_enabled=$(jsonfilter -i "$config_file" -e '@.full_backup.enabled' 2>/dev/null || true)
+        _imp_full_schedule=$(jsonfilter -i "$config_file" -e '@.full_backup.schedule' 2>/dev/null || true)
+        _imp_full_time=$(jsonfilter -i "$config_file" -e '@.full_backup.time' 2>/dev/null || true)
+        _imp_full_day=$(jsonfilter -i "$config_file" -e '@.full_backup.day' 2>/dev/null || true)
+        _imp_full_day_month=$(jsonfilter -i "$config_file" -e '@.full_backup.day_month' 2>/dev/null || true)
+    else
+        # 没有 jsonfilter 时，旧的 grep/sed 解析只对 export_config 生成的多行
+        # JSON 可靠；单行 JSON 会被贪婪匹配取错值，宁可明确拒绝也不静默导入错误配置。
+        if [ "$(wc -l < "$config_file" 2>/dev/null || echo 0)" -le 1 ]; then
+            echo "错误：系统缺少 jsonfilter，无法安全解析单行 JSON；请使用本插件导出的多行配置"
+            log_error "缺少 jsonfilter，拒绝解析单行 JSON 配置"
+            return 1
+        fi
+
+        # 基础配置
+        _imp_webdav_url=$(grep '"webdav_url"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_username=$(grep '"username"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_password=$(grep '"password"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_remote_root=$(grep '"remote_root"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_max_remote=$(grep '"max_remote_backups"' "$config_file" | sed 's/.*: *"?\([0-9]*\)"?.*/\1/') || true
+        _imp_max_local=$(grep '"max_local_backups"' "$config_file" | sed 's/.*: *"?\([0-9]*\)"?.*/\1/') || true
+        _imp_backup_storage=$(grep '"backup_storage"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_keep_local=$(grep '"keep_local_backup"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_tls_insecure=$(grep '"tls_insecure"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+        _imp_full_scope=$(grep '"full_backup_scope"' "$config_file" | sed 's/.*: *"\([^"]*\)".*/\1/') || true
+
+        # 提取嵌套对象内容
+        local light_section
+        local full_section
+        light_section=$(sed -n '/"light_backup": {/,/},/p' "$config_file" | sed '1d;$d')
+        full_section=$(sed -n '/"full_backup": {/,/},/p' "$config_file" | sed '1d;$d')
+        [ -z "$light_section" ] && light_section=$(grep -A20 '"light_backup"' "$config_file") || true
+        [ -z "$full_section" ] && full_section=$(grep -A20 '"full_backup"' "$config_file") || true
+
+        _imp_light_enabled=$(echo "$light_section" | grep '"enabled"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_light_schedule=$(echo "$light_section" | grep '"schedule"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_light_time=$(echo "$light_section" | grep '"time"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_light_day=$(echo "$light_section" | grep '"day"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_light_day_month=$(echo "$light_section" | grep '"day_month"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+
+        _imp_full_enabled=$(echo "$full_section" | grep '"enabled"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_full_schedule=$(echo "$full_section" | grep '"schedule"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_full_time=$(echo "$full_section" | grep '"time"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_full_day=$(echo "$full_section" | grep '"day"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+        _imp_full_day_month=$(echo "$full_section" | grep '"day_month"' | sed 's/.*: *"\([^"]*\)".*/\1/' || true)
+    fi
     
     # 步骤4：验证配置值
     _validate_import_values || true  # 有警告不中断
     
     # 步骤5：应用配置
-    _apply_imported_config
-    
-    # 步骤6：重新设置定时任务
-    setup_cron
-    
+    if ! _apply_imported_config; then
+        echo "错误：配置写入失败"
+        log_audit "import_config" "failed" "配置写入 UCI 失败"
+        return 1
+    fi
+
+    # 步骤6：重新设置定时任务；crontab 写失败时不能假装导入成功。
+    if ! setup_cron; then
+        echo "错误：配置已写入，但定时任务设置失败"
+        log_audit "import_config" "failed" "配置已导入但定时任务设置失败"
+        return 1
+    fi
+
     # 清理全局变量
-    unset _imp_webdav_url _imp_username _imp_remote_root _imp_max_remote _imp_max_local
-    unset _imp_backup_storage _imp_keep_local
+    unset _imp_webdav_url _imp_username _imp_password _imp_remote_root _imp_max_remote _imp_max_local
+    unset _imp_backup_storage _imp_keep_local _imp_tls_insecure _imp_full_scope
     unset _imp_light_enabled _imp_light_schedule _imp_light_time _imp_light_day _imp_light_day_month
     unset _imp_full_enabled _imp_full_schedule _imp_full_time _imp_full_day _imp_full_day_month
-    
+
     echo "配置导入成功"
     log_audit "import_config" "success" "配置已导入"
     return 0
@@ -2954,7 +3658,7 @@ mkdir -p "$(dirname "$LOG_FILE")"
 # LOCAL_BACKUP_DIR 将在 read_config 后由 prepare_temp_dir 创建
 mkdir -p "$(dirname "$STATUS_FILE")"
 
-case "$1" in
+case "${1:-}" in
     test)
         test_connection
         ;;
@@ -2970,6 +3674,10 @@ case "$1" in
         list_remote_backups
         ;;
     download)
+        if [ $# -lt 3 ]; then
+            echo "用法: $0 download <light|full> <filename>"
+            exit 1
+        fi
         download_backup "$2" "$3"
         ;;
     list_plugins)
@@ -2980,8 +3688,12 @@ case "$1" in
         list_plugins_cmd "$2" "$3" "${4:-all}"
         ;;
     restore)
+        if [ $# -lt 4 ]; then
+            echo "用法: $0 restore <light|full> <filename> <mode> [options]"
+            exit 1
+        fi
         acquire_lock || exit 1
-        do_restore "$2" "$3" "$4" "$5"
+        do_restore "$2" "$3" "$4" "${5:-}"
         ;;
     setup_cron)
         setup_cron
@@ -3002,6 +3714,10 @@ case "$1" in
         export_config
         ;;
     import_config)
+        if [ $# -lt 2 ]; then
+            echo "用法: $0 import_config <config_file>"
+            exit 1
+        fi
         import_config "$2"
         ;;
     *)

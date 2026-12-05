@@ -108,11 +108,13 @@ sed -i '/jianguoyun-backup/d' /etc/crontabs/root
 
 # 删除程序文件
 rm -f /usr/bin/jianguoyun-backup.sh
+rm -f /usr/bin/jianguoyun-update.sh
 rm -f /etc/init.d/jianguoyun-backup
 rm -f /etc/uci-defaults/99-jianguoyun-backup
-rm -rf /usr/lib/lua/luci/controller/jianguoyun-backup.lua
-rm -rf /usr/lib/lua/luci/model/cbi/jianguoyun-backup.lua
-rm -rf /usr/lib/lua/luci/view/jianguoyun-backup/
+rm -f /usr/share/luci/menu.d/jianguoyun-backup.json
+rm -f /usr/share/rpcd/acl.d/jianguoyun-backup.json
+rm -rf /www/luci-static/resources/view/jianguoyun-backup
+rm -f /www/luci-static/resources/jianguoyun/kit.js
 
 # 清理运行时文件
 rm -rf /var/run/jianguoyun-backup.lock
@@ -124,4 +126,4 @@ rm -f /tmp/luci-indexcache
 
 ---
 
-**最后更新：** 2026-06-29
+**最后更新：** 2026-12-05

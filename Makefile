@@ -17,7 +17,7 @@ LUCI_LICENSE:=GPL-3.0
 
 PKG_NAME:=luci-app-jianguoyun-backup
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 PKG_LICENSE:=GPL-3.0
 
 include $(TOPDIR)/feeds/luci/luci.mk
@@ -36,6 +36,7 @@ define Package/luci-app-jianguoyun-backup/postinst
 #!/bin/sh
 if [ -z "$${IPKG_INSTROOT}" ]; then
 	chmod 600 /etc/config/jianguoyun-backup 2>/dev/null || true
+	chmod 700 /etc/jianguoyun-backup /etc/jianguoyun-backup/local /etc/jianguoyun-backup/snapshots 2>/dev/null || true
 	if [ -x /etc/init.d/jianguoyun-backup ]; then
 		/etc/init.d/jianguoyun-backup enable
 		/etc/init.d/jianguoyun-backup start

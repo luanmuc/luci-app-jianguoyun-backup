@@ -38,19 +38,20 @@ pkg_format() {
 
 local_version() {
 	_v=
+	_fmt=$(pkg_format)
 
-	if [ -f /usr/lib/opkg/status ]; then
-		_v=$(awk -v p="$PKG" '
-			$1 == "Package:" { cur = $2 }
-			cur == p && $1 == "Version:" { print $2; exit }
-		' /usr/lib/opkg/status)
-	fi
-
-	if [ -z "$_v" ] && [ -f /lib/apk/db/installed ]; then
+	if [ "$_fmt" = "apk" ] && [ -f /lib/apk/db/installed ]; then
 		_v=$(awk -v p="$PKG" '
 			/^P:/ { cur = substr($0, 3) }
 			cur == p && /^V:/ { print substr($0, 3); exit }
 		' /lib/apk/db/installed)
+	fi
+
+	if [ -z "$_v" ] && [ -f /usr/lib/opkg/status ]; then
+		_v=$(awk -v p="$PKG" '
+			$1 == "Package:" { cur = $2 }
+			cur == p && $1 == "Version:" { print $2; exit }
+		' /usr/lib/opkg/status)
 	fi
 
 	if [ -z "$_v" ] && command -v opkg >/dev/null 2>&1; then
@@ -236,8 +237,8 @@ cmd_check() {
 		# 本地版本比 CDN 还新（自己编的包），不提示更新，避免降级
 		echo "update=no"
 	else
-		# 版本号不是标准形式，比不了就按「不一样就是有更新」处理
-		echo "update=yes"
+		# 版本号不是标准形式时不冒险升级，避免把本地高版本降级。
+		echo "update=no"
 	fi
 }
 
@@ -251,6 +252,21 @@ cmd_install() {
 		-*|*/*|*..*|*[!A-Za-z0-9._-]*) err "文件名不合法：$_file"; exit 1 ;;
 	esac
 
+	# 与备份/恢复共用锁，避免更新插件时后台备份正在写同一目录。
+	LOCK_DIR=/var/run/jianguoyun-backup.lock
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		_pid=""
+		[ -f "$LOCK_DIR/pid" ] && _pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+		if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+			err "备份/恢复/更新正在进行 (PID: $_pid)，请稍后再试"
+			exit 1
+		fi
+		rm -rf "$LOCK_DIR"
+		mkdir "$LOCK_DIR" 2>/dev/null || { err "无法获取更新锁"; exit 1; }
+	fi
+	echo $$ > "$LOCK_DIR/pid"
+	trap 'rm -rf "$LOCK_DIR"' EXIT INT TERM HUP
+
 	_fmt=$(pkg_format)
 	_dir=${DIST_DIR}
 	mkdir -p "$_dir" || { err "无法创建临时目录 $_dir"; exit 1; }
@@ -261,6 +277,15 @@ cmd_install() {
 		exit 1
 	}
 	_man_sha=$(json_val sha256 "$_dir/manifest-$_fmt.json")
+	_man_file=$(json_val file "$_dir/manifest-$_fmt.json")
+	if [ "$_man_file" != "$_file" ]; then
+		err "manifest 里的文件名与请求不一致（manifest=${_man_file:-空}，请求=$_file），安装中止"
+		exit 1
+	fi
+	case "$_file" in
+		*."$_fmt") ;;
+		*) err "文件扩展名与当前包管理器不匹配：$_file"; exit 1 ;;
+	esac
 	if [ "$_man_sha" != "$_sha" ]; then
 		err "manifest 里的 sha256 与界面传来的不一致，安装中止"
 		exit 1

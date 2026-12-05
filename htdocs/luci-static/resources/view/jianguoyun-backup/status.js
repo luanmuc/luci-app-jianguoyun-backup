@@ -5,6 +5,7 @@
 
 var TEXT = {
 	idle:       [ '空闲', 'muted' ],
+	running:    [ '进行中', 'info' ],
 	preparing:  [ '准备中', 'info' ],
 	backing_up: [ '备份中', 'info' ],
 	uploading:  [ '上传中', 'info' ],

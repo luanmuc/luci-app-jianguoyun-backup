@@ -52,6 +52,12 @@ return view.extend({
 		var maxLocal  = kit.textInput({ value: g('max_local_backups', '5'), width: 120 });
 		var keepLocal = kit.selectInput({ value: g('keep_local_backup', '0') },
 			[ [ '0', '不保留，只传云端' ], [ '1', '本地也留一份' ] ]);
+		var storage = kit.selectInput({ value: g('backup_storage', 'tmp') },
+			[ [ 'tmp', '/tmp（重启丢失）' ], [ 'permanent', '/etc（重启保留）' ] ]);
+		var tlsInsecure = E('input', { 'type': 'checkbox' });
+		if (g('tls_insecure', '0') === '1') tlsInsecure.checked = true;
+		var fullScope = kit.selectInput({ value: g('full_backup_scope', 'plugins') },
+			[ [ 'plugins', '仅插件及依赖（推荐）' ], [ 'all', '所有已安装包（体积很大）' ] ]);
 
 		/* 一块定时：启用 / 频率 / 时间 / 星期或几号，collect() 把值交回给保存逻辑 */
 		function cronSection(name, title, desc) {
@@ -110,7 +116,7 @@ return view.extend({
 		var light = cronSection('light_backup', '轻量备份定时',
 			'只备份 /etc 下的配置，几十 KB，适合每天跑。');
 		var full = cronSection('full_backup', '全量备份定时',
-			'额外打包已安装插件的安装包，体积大，建议每周一次。');
+			'额外打包插件安装包。默认只打包非核心插件，体积大，建议每周一次。');
 
 		function saveAll() {
 			var fields = [
@@ -119,15 +125,19 @@ return view.extend({
 				[ 'global', 'remote_root', root.value.trim() ],
 				[ 'global', 'max_remote_backups', maxRemote.value.trim() ],
 				[ 'global', 'max_local_backups', maxLocal.value.trim() ],
-				[ 'global', 'keep_local_backup', keepLocal.value ]
+				[ 'global', 'keep_local_backup', keepLocal.value ],
+				[ 'global', 'backup_storage', storage.value ],
+				[ 'global', 'tls_insecure', tlsInsecure.checked ? '1' : '0' ],
+				[ 'global', 'full_backup_scope', fullScope.value ]
 			];
 
 			if (!fields[0][2]) throw new Error('服务器地址不能为空');
 			if (!fields[2][2]) fields[2][2] = 'OpenWrt_Backup';
 
 			[ maxRemote, maxLocal ].forEach(function (el, i) {
-				if (!/^\d+$/.test(el.value.trim()) || +el.value.trim() < 1)
-					throw new Error((i ? '本地' : '云端') + '保留份数要填正整数');
+				var v = el.value.trim();
+				if (!/^\d+$/.test(v) || +v < 1 || +v > 100)
+					throw new Error((i ? '本地' : '云端') + '保留份数要填 1-100 的整数');
 			});
 
 			var all = fields
@@ -159,16 +169,25 @@ return view.extend({
 
 			kit.card({ title: '保留策略' }, [
 				kit.field('云端最多保留', maxRemote, '超出后自动删最旧的'),
-				kit.field('本地最多保留', maxLocal),
-				kit.field('本地副本', keepLocal, '本地副本放在 /etc/jianguoyun-backup/local')
+				kit.field('本地最多保留', maxLocal, '只统计本地 .tar.gz，不含 .md5'),
+				kit.field('本地副本', keepLocal, '是否在路由器上再留一份'),
+				kit.field('本地副本位置', storage, 'tmp 重启丢失；permanent 放 /etc，重启保留'),
+				kit.field('全量备份范围', fullScope, 'plugins 只打包非核心包，all 会包含系统包')
+			]),
+
+			kit.card({ title: '连接安全' }, [
+				kit.field('跳过 TLS 证书校验', E('label', {
+					'style': 'display:inline-flex;gap:6px;align-items:center;font-size:13px'
+				}, [ tlsInsecure, '仅当固件 CA 证书不全、连接报证书错误时临时开启' ]),
+					'默认关闭。开启后不再验证服务器证书，备份凭据可能被中间人截获。')
 			]),
 
 			light.node,
 			full.node,
 
 			kit.card({ title: '保存' }, [
-				kit.note('设置保存后，「写入定时任务」才会把上面的时间同步到 crontab；' +
-				         '只改设置不点它，定时不会变。', 'info'),
+				kit.note('「写入定时任务」会先保存当前设置，再把上面的时间同步到 crontab；' +
+				         '只点「保存设置」不会改已有定时。', 'info'),
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:10px' }, [
 					kit.btn({
 						label: '保存设置', tone: 'apply', busyText: '保存中…',
@@ -185,10 +204,13 @@ return view.extend({
 					}),
 					kit.btn({
 						label: '写入定时任务', tone: 'action', busyText: '写入中…',
-						desc: '保存后点一次，把上面两个定时写进 crontab',
+						desc: '先保存设置，再把上面两个定时写进 crontab',
 						run: function () {
-							return kit.exec([ 'setup_cron' ]).then(function (out) {
-								kit.notify('ok', '定时任务已更新');
+							/* 先保存，避免用户改了时间但 crontab 仍写旧值。 */
+							return saveAll().then(function () {
+								return kit.exec([ 'setup_cron' ]);
+							}).then(function (out) {
+								kit.notify('ok', '设置已保存，定时任务已更新');
 								return out;
 							});
 						}
