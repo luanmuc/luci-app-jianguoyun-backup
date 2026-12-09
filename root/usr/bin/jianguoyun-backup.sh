@@ -1319,6 +1319,9 @@ webdav_download() {
     else
         log_error "文件下载失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
     fi
+    # 同名文件可能是上一次成功下载留下的。这次失败了如果还留着，
+    # 恢复流程会拿旧包当新包校验（md5 也一起失败才发现），
+    # 手动下载则看起来像下载成功。失败就删干净。
     rm -f "$local_file"
     return 1
 }
@@ -1490,9 +1493,20 @@ test_connection() {
             fi
             echo "SUCCESS: 根目录创建成功"
             ;;
+        403)
+            echo "ERROR: 权限不足（HTTP 403），检查账号对该远程目录是否有读写权限"
+            log_audit "test_connection" "failed" "权限不足"
+            return 1
+            ;;
         000)
             echo "ERROR: 网络连接失败，请检查网络设置"
             log_audit "test_connection" "failed" "网络连接失败"
+            return 1
+            ;;
+        500|502|503|504)
+            # 这里不做重试：测连接是给用户即时反馈的，慢比错误更让人困惑。
+            echo "ERROR: 服务器错误（HTTP $http_code），隔一会儿再试或换个时间"
+            log_audit "test_connection" "failed" "服务器错误 $http_code"
             return 1
             ;;
         *)
