@@ -59,6 +59,21 @@ return view.extend({
 		draw();
 		poll.add(refresh, 5);
 
+		/* 「最近操作」只在渲染时取过一次，备份完要重新拉，否则看到的还是上一轮。 */
+		function refreshAudit() {
+			return kit.exec([ 'audit_log' ]).catch(function () { return ''; }).then(function (text) {
+				var lines = (text || '').split(/\r?\n/).filter(Boolean);
+				auditBox.innerHTML = '';
+				if (lines.length)
+					auditBox.appendChild(E('pre', {
+						'style': 'margin:0;max-height:220px;overflow:auto;font-size:12px;white-space:pre-wrap;' +
+						         'background:rgba(0,0,0,.04);padding:10px;border-radius:6px'
+					}, [ lines.slice(-20).join('\n') ]));
+				else
+					auditBox.appendChild(kit.empty('还没有操作记录'));
+			});
+		}
+
 		/*
 		 * 后端是同步跑的，备份没结束命令就不返回，所以这里不能用「已下发」这种说法，
 		 * 按钮的忙碌态会一直挂到脚本退出。跑完再刷新一次状态。
@@ -67,11 +82,20 @@ return view.extend({
 			return kit.exec([ kind ]).then(function (out) {
 				kit.notify('ok', kind === 'full_backup' ? '全量备份完成' : '轻量备份完成');
 				setTimeout(refresh, 500);
+				refreshAudit();
 				return out;
 			});
 		}
 
 		var auditLines = (audit || '').split(/\r?\n/).filter(Boolean);
+		var auditBox = E('div', {}, [
+			auditLines.length
+				? E('pre', {
+					'style': 'margin:0;max-height:220px;overflow:auto;font-size:12px;white-space:pre-wrap;' +
+					         'background:rgba(0,0,0,.04);padding:10px;border-radius:6px'
+				}, [ auditLines.slice(-20).join('\n') ])
+				: kit.empty('还没有操作记录')
+		]);
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, [ '备份' ]),
@@ -98,14 +122,7 @@ return view.extend({
 			kit.card({
 				title: '最近操作',
 				desc: '完整的运行日志在「日志」页。'
-			}, [
-				auditLines.length
-					? E('pre', {
-						'style': 'margin:0;max-height:220px;overflow:auto;font-size:12px;white-space:pre-wrap;' +
-						         'background:rgba(0,0,0,.04);padding:10px;border-radius:6px'
-					}, [ auditLines.slice(-20).join('\n') ])
-					: kit.empty('还没有操作记录')
-			])
+			}, [ auditBox ])
 		]);
 	},
 

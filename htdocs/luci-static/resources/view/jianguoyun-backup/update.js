@@ -105,8 +105,16 @@ return view.extend({
 			},
 			done: function (out) {
 				var kv = kit.parseKV(out);
+				resultBox.innerHTML = '';
+				resultBox.appendChild(kit.note('更新完成，当前版本：' +
+					(kv.installed_now || '已安装') + '。页面马上刷新。', 'ok'));
 				kit.notify('ok', '更新完成：' + (kv.installed_now || '已安装'));
 				kit.reload(1600);
+			},
+			fail: function (err) {
+				/* 失败时别让「正在下载并校验…」一直留在页面上 */
+				resultBox.innerHTML = '';
+				resultBox.appendChild(kit.note('更新失败：' + ((err && err.message) || err), 'err'));
 			}
 		});
 		installBtn.disabled = true;

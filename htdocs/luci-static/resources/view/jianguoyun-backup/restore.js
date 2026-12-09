@@ -78,6 +78,13 @@ return view.extend({
 				? kit.note('获取备份列表失败：' + lists.error, 'err')
 				: '',
 
+			E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px' }, [
+				kit.btn({
+					label: '刷新列表', tone: 'action', busyText: '刷新中…',
+					run: function () { return Promise.resolve().then(function () { location.reload(); }); }
+				})
+			]),
+
 			kit.note('恢复会覆盖当前配置，恢复前脚本会自动打一份快照到 /etc/jianguoyun-backup/snapshots，' +
 			         '出问题可以用快照回退。为确保还能登录，默认不恢复 /etc/passwd、/etc/shadow、' +
 			         'SSH host key 和当前 WebDAV 配置。', 'warn'),
@@ -122,8 +129,14 @@ return view.extend({
 					run: function () {
 						return kit.exec([ 'restore', type, file, mode.value ]).then(function (out) {
 							ui.hideModal();
-							kit.showText('恢复结果', out);
+							/* 老版本后端只把过程写进日志文件，stdout 可能是空的 */
+							kit.showText('恢复结果',
+								out || '恢复命令已执行完成。详细过程见「日志」页。');
 						});
+					},
+					fail: function (err) {
+						ui.hideModal();
+						kit.showText('恢复失败', (err && err.message) || String(err));
 					}
 				})
 			])

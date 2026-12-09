@@ -216,6 +216,7 @@ validate_restore_mode() {
             ;;
         *)
             log_error "无效的恢复模式: $mode"
+            echo "错误：无效的恢复模式"
             return 1
             ;;
     esac
@@ -328,13 +329,25 @@ update_status() {
     local progress="$2"
     local message="$3"
     local timestamp=$(date "+%Y-%m-%d %H:%M:%S")
-    
-    cat > "$STATUS_FILE" << EOF
+
+    # 界面每 5 秒轮询这个文件，直接覆盖会读到“写了一半”的状态；
+    # 先写临时文件再 mv（同一文件系统内 mv 是原子的）。
+    # 状态文件写不进去也不能让 set -e 把备份流程杀掉，所以整段都吞掉错误。
+    local tmp_status="${STATUS_FILE}.$$"
+    if cat > "$tmp_status" 2>/dev/null << EOF
 status=$status
 progress=$progress
 message=$message
 timestamp=$timestamp
 EOF
+    then
+        if ! mv -f "$tmp_status" "$STATUS_FILE" 2>/dev/null; then
+            cat "$tmp_status" > "$STATUS_FILE" 2>/dev/null || true
+            rm -f "$tmp_status" 2>/dev/null || true
+        fi
+    else
+        rm -f "$tmp_status" 2>/dev/null || true
+    fi
 }
 
 # ==================== 包管理器适配 ====================
@@ -1342,30 +1355,43 @@ webdav_list() {
             # 目录尚未创建不是错误；对调用方返回空列表，避免“轻量/全量
             # 任一目录不存在”把整个云端列表页判成失败。
             log_info "目录不存在，按空列表处理: $remote_path"
-            rm -f "$tmp_body"
+            rm -f "$tmp_body" "${tmp_body}.flat"
             return 0
         fi
         log_error "目录列表请求失败: $remote_path（HTTP ${WEBDAV_HTTP_CODE:-000}）"
-        rm -f "$tmp_body"
+        rm -f "$tmp_body" "${tmp_body}.flat"
         return 1
     fi
 
     # WebDAV 服务器可能使用 D: 或 d: 前缀。这里只取 href 的 basename，
     # 避免把 remote_path 直接拼进 sed 正则。
-    if grep -qiE '<[A-Za-z0-9]+:href>' "$tmp_body" 2>/dev/null; then
-        grep -oE '<[A-Za-z0-9]+:href>[^<]*</[A-Za-z0-9]+:href>' "$tmp_body" |
+    #
+    # 有些服务/反代会把响应排版成「<D:href> 换行 路径 换行 </D:href>」，
+    # grep -o 不能跨行匹配，会得到空列表——那会让界面误报「云端没有备份」。
+    # 先把整个 XML 压成一行再取，紧凑和美化两种排版都能处理。
+    local flat_body="${tmp_body}.flat"
+    if tr -d '\r\n' < "$tmp_body" > "$flat_body" 2>/dev/null; then
+        :
+    else
+        cp "$tmp_body" "$flat_body" 2>/dev/null || flat_body="$tmp_body"
+    fi
+
+    if grep -qiE '<[A-Za-z0-9]+:href>' "$flat_body" 2>/dev/null; then
+        grep -oE '<[A-Za-z0-9]+:href>[^<]*</[A-Za-z0-9]+:href>' "$flat_body" |
             sed -e 's|^<[A-Za-z0-9]*:href>||' \
-                -e 's|</[A-Za-z0-9]*:href>$||' |
+                -e 's|</[A-Za-z0-9]*:href>$||' \
+                -e 's|^[[:space:]]*||' \
+                -e 's|[[:space:]]*$||' |
             grep -v '/$' |
             sed 's|.*/||' |
             grep -v '^$' || true
-        rm -f "$tmp_body"
+        rm -f "$tmp_body" "$flat_body"
         return 0
     fi
 
     log_error "目录列表解析失败，响应格式异常"
     log_warning "排查建议：服务器返回格式可能不是标准 WebDAV XML"
-    rm -f "$tmp_body"
+    rm -f "$tmp_body" "$flat_body"
     return 1
 }
 
@@ -1493,6 +1519,8 @@ test_connection() {
     local test_file="${REMOTE_ROOT}/.write_test_$$"
     echo "test" > /tmp/.webdav_test_$$
     if ! webdav_upload "/tmp/.webdav_test_$$" "$test_file"; then
+        # 上传可能半途失败（例如 403），远端留着空探测文件很难看，失败也清一次。
+        webdav_delete "$test_file" || true
         rm -f /tmp/.webdav_test_$$
         echo "ERROR: 写入权限测试失败"
         log_audit "test_connection" "failed" "写入权限测试失败"
@@ -3048,6 +3076,7 @@ do_restore() {
         light|full) ;;
         *)
             log_error "无效的备份类型: $type"
+            echo "错误：无效的备份类型"
             return 1
             ;;
     esac
@@ -3055,6 +3084,7 @@ do_restore() {
     # 验证文件名，只允许安全字符，防止路径遍历
     if ! validate_filename "$filename"; then
         log_error "文件名包含非法字符: $filename"
+        echo "错误：文件名包含非法字符"
         return 1
     fi
     
@@ -3083,6 +3113,7 @@ do_restore() {
         log_error "配置快照创建失败，终止恢复以避免无法回滚"
         update_status "failed" "100" "配置快照创建失败"
         log_audit "restore" "failed" "配置快照创建失败"
+        echo "错误：配置快照创建失败，已中止恢复（没有做任何改动）"
         return 1
     fi
     
@@ -3096,6 +3127,7 @@ do_restore() {
         log_error "备份文件下载失败"
         update_status "failed" "100" "下载失败"
         log_audit "restore" "failed" "下载失败"
+        echo "错误：备份文件下载失败（检查网络或云端文件是否还在）"
         return 1
     fi
     
@@ -3116,6 +3148,7 @@ do_restore() {
             rm -f "$local_file" "$checksum_file"
             update_status "failed" "100" "校验失败"
             log_audit "restore" "failed" "校验和验证失败"
+            echo "错误：备份文件校验和不匹配，文件可能损坏，已中止"
             return 1
         fi
     else
@@ -3128,6 +3161,7 @@ do_restore() {
         rm -f "$local_file" "$checksum_file"
         update_status "failed" "100" "备份包路径非法"
         log_audit "restore" "failed" "备份包包含非法路径"
+        echo "错误：备份包含非法路径，已拒绝解压"
         return 1
     fi
 
@@ -3145,6 +3179,7 @@ do_restore() {
         rm -f "$local_file" "$checksum_file"
         update_status "failed" "100" "磁盘空间不足"
         log_audit "restore" "failed" "恢复前磁盘空间预检失败"
+        echo "错误：磁盘空间不足，已中止恢复"
         return 1
     fi
 
@@ -3160,6 +3195,7 @@ do_restore() {
         rm -f "$local_file" "$checksum_file"
         update_status "failed" "100" "解压失败"
         log_audit "restore" "failed" "解压失败"
+        echo "错误：备份文件解压失败"
         return 1
     fi
     
@@ -3226,6 +3262,7 @@ do_restore() {
             rm -f "$local_file" "$checksum_file"
             update_status "failed" "100" "未知模式"
             log_audit "restore" "failed" "未知恢复模式"
+            echo "错误：未知的恢复模式"
             return 1
             ;;
     esac
@@ -3238,6 +3275,7 @@ do_restore() {
         update_status "failed" "100" "恢复未完全成功"
         log_error "恢复未完全成功，请查看日志"
         log_audit "restore" "failed" "恢复未完全成功"
+        echo "恢复未完全成功，具体哪一步失败见「日志」页。"
         return 1
     fi
     
@@ -3247,6 +3285,9 @@ do_restore() {
     log_warning "建议重启路由器以确保所有配置完全生效"
     log_info "提示：网络、防火墙、服务类配置通常需要重启后生效"
     log_audit "restore" "success" "恢复完成"
+    # 界面用 stdout 展示结果，这里补一段人类可读的汇总。
+    echo "恢复完成：$type/$filename（模式：$mode）"
+    echo "网络、防火墙、服务类配置需要重启路由器后才会完全生效。"
     return 0
 }
 
@@ -3343,7 +3384,19 @@ $minute $hour $FULL_DAY_MONTH * * /usr/bin/jianguoyun-backup.sh full_backup"
     fi
 
     # 重启cron服务
-    /etc/init.d/cron restart 2>/dev/null || log_warning "cron服务重启失败，定时任务可能不立即生效"
+    # 只把结果写日志；rc.common 的启动/停止提示会打到 stdout，
+    # 页面拿 stdout 当结果展示，不能让它混进去。
+    /etc/init.d/cron restart >/dev/null 2>&1 || log_warning "cron服务重启失败，定时任务可能不立即生效"
+
+    # 界面要看到“到底写进去了什么”，只写日志文件是不够的。
+    local now_cron
+    now_cron=$(crontab -l 2>/dev/null | grep 'jianguoyun-backup' || true)
+    if [ -n "$now_cron" ]; then
+        echo "当前生效的定时任务："
+        printf '%s\n' "$now_cron"
+    else
+        echo "两个定时都没启用，已清掉 crontab 里 jianguoyun 相关条目"
+    fi
 
     log_info "定时任务设置完成"
     return 0
@@ -3833,7 +3886,13 @@ EOF
 
 # 清空日志
 clear_log() {
-    > "$LOG_FILE"
+    # 日志目录可能被手动删过；直接 ``> 文件`` 在目录不存在时会失败，
+    # set -e 下还会让“清空”这个只读操作变成整个脚本报错退出。
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    if ! : > "$LOG_FILE" 2>/dev/null; then
+        echo "错误：无法写入日志文件 $LOG_FILE"
+        return 1
+    fi
     echo "日志已清空"
     log_audit "clear_log" "success" "日志已清空"
     return 0
@@ -3842,7 +3901,17 @@ clear_log() {
 # 查看日志
 show_log() {
     if [ -f "$LOG_FILE" ]; then
-        cat "$LOG_FILE"
+        # 日志上限 1MB，整份塞给 ubus/浏览器既慢又可能被截断；
+        # 界面只看最近的，完整内容留在设备上。
+        local total
+        total=$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)
+        case "$total" in ''|*[!0-9]*) total=0 ;; esac
+        if [ "$total" -gt 200 ]; then
+            echo "（只显示最近 200 行，共 $total 行；完整日志：$LOG_FILE）"
+            tail -n 200 "$LOG_FILE"
+        else
+            cat "$LOG_FILE"
+        fi
     else
         echo "暂无日志记录"
     fi
@@ -3851,7 +3920,15 @@ show_log() {
 # 查看审计日志
 show_audit_log() {
     if [ -f "$AUDIT_LOG" ]; then
-        cat "$AUDIT_LOG"
+        local total
+        total=$(wc -l < "$AUDIT_LOG" 2>/dev/null || echo 0)
+        case "$total" in ''|*[!0-9]*) total=0 ;; esac
+        if [ "$total" -gt 100 ]; then
+            echo "（只显示最近 100 条，共 $total 条）"
+            tail -n 100 "$AUDIT_LOG"
+        else
+            cat "$AUDIT_LOG"
+        fi
     else
         echo "暂无审计记录"
     fi

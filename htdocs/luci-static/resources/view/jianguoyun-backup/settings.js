@@ -18,7 +18,12 @@ function obfuscate(plain) {
 	if (!plain) return '';
 	var buf = '';
 	for (var i = 0; i < plain.length; i++) {
-		var a = plain.charCodeAt(i) + OFFSET;
+		var code = plain.charCodeAt(i);
+		/* 后端用 printf "%d" 逐字节处理，中文/emoji 这类多字节字符会算错，
+		 * btoa 也会直接抛 InvalidCharacterError，所以这里先给出人话错误。 */
+		if (code < 32 || code > 126)
+			throw new Error('应用密码里不能有中文或其他非 ASCII 字符，坚果云的应用密码是字母加数字');
+		var a = code + OFFSET;
 		if (a > 126) a -= 94;
 		buf += String.fromCharCode(a);
 	}
