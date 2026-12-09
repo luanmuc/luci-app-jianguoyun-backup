@@ -108,7 +108,9 @@ function selectInput(opts, items) {
 		}));
 }
 
-/* 按钮：确认 -> 禁用并显示忙碌文案 -> 结束恢复 */
+/* 按钮：确认 -> 禁用并显示忙碌文案 -> 结束恢复。
+ * opts.fail(err) 会在失败时先调用，页面可以借此把错误写进常驻的结果区，
+ * 不再只靠顶部那条点一下就消失的通知。 */
 function btn(opts) {
 	opts = opts || {};
 	var label = opts.label || '确定';
@@ -122,6 +124,7 @@ function btn(opts) {
 
 	el = E('button', {
 		'class': 'cbi-button cbi-button-' + (opts.tone || 'action'),
+		'title': opts.desc || null,
 		'click': function (ev) {
 			ev.preventDefault();
 			if (el.disabled) return;
@@ -137,6 +140,9 @@ function btn(opts) {
 				if (opts.done) opts.done(r);
 			}).catch(function (e) {
 				setBusy(false);
+				if (opts.fail) {
+					try { opts.fail(e); } catch (ignore) {}
+				}
 				notify('err', (e && e.message) || String(e));
 			});
 		}

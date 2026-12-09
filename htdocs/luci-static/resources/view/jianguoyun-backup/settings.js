@@ -118,6 +118,31 @@ return view.extend({
 		var full = cronSection('full_backup', '全量备份定时',
 			'额外打包插件安装包。默认只打包非核心插件，体积大，建议每周一次。');
 
+		/*
+		 * 结果区：保存和测试的结果都留在这块，不再只弹一次性通知——
+		 * 顶部的通知关掉就没了，用户会不知道到底成没成。
+		 */
+		var resultBox = E('div', { 'style': 'margin-top:12px' });
+
+		function showResult(what, ok, text) {
+			var d = new Date();
+			var ts = [ d.getHours(), d.getMinutes(), d.getSeconds() ].map(function (n) {
+				return (n < 10 ? '0' : '') + n;
+			}).join(':');
+
+			resultBox.innerHTML = '';
+			resultBox.appendChild(E('div', {
+				'style': 'display:flex;gap:8px;align-items:center;margin-bottom:6px'
+			}, [
+				kit.badge(ok ? '成功' : '失败', ok ? 'ok' : 'err'),
+				E('span', { 'style': 'font-size:12px;opacity:.65' }, [ what + ' · ' + ts ])
+			]));
+			resultBox.appendChild(E('pre', {
+				'style': 'margin:0;max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;' +
+				         'background:rgba(0,0,0,.04);padding:10px;border-radius:6px'
+			}, [ text || '（无输出）' ]));
+		}
+
 		function saveAll() {
 			var fields = [
 				[ 'global', 'webdav_url', url.value.trim() ],
@@ -151,7 +176,12 @@ return view.extend({
 				uci.set(PKG, 'global', 'password', obfuscate(pass.value));
 			}
 
-			return uci.save().then(function () { return uci.commit(PKG); });
+			/*
+			 * 客户端 uci 没有 commit()，save() 只是把改动推给 ubus 暂存，
+			 * 真正落盘要 apply()（内部 uci commit + 回滚保护，成功后自动 confirm）。
+			 * 以前这里写 uci.commit(PKG)，在 LuCI 上必然抛 TypeError。
+			 */
+			return uci.save().then(function () { return uci.apply(30); });
 		}
 
 		return E('div', { 'class': 'cbi-map' }, [
@@ -194,17 +224,29 @@ return view.extend({
 						run: function () {
 							return saveAll().then(function () {
 								kit.notify('ok', '设置已保存');
+								showResult('保存设置', true, '配置已写入 /etc/config/' + PKG);
 							});
+						},
+						fail: function (err) {
+							showResult('保存设置', false, (err && err.message) || String(err));
 						}
 					}),
 					kit.btn({
-						label: '测试连接', tone: 'action', busyText: '测试中…',
-						done: function (out) { kit.showText('连接测试', out); },
+						label: '测试连接', tone: 'action', busyText: '测试中，最长约 1 分钟…',
 						run: function () {
 							/* 测试连接前先保存，否则测的是旧配置，用户会以为新配置可用。 */
-							return saveAll().then(function () {
+							return saveAll().catch(function (err) {
+								throw new Error('保存配置失败，测试没执行：' + ((err && err.message) || err));
+							}).then(function () {
 								return kit.exec([ 'test' ]);
 							});
+						},
+						done: function (out) {
+							showResult('连接测试', true, out);
+							kit.notify('ok', '连接测试通过');
+						},
+						fail: function (err) {
+							showResult('连接测试', false, (err && err.message) || String(err));
 						}
 					}),
 					kit.btn({
@@ -216,11 +258,16 @@ return view.extend({
 								return kit.exec([ 'setup_cron' ]);
 							}).then(function (out) {
 								kit.notify('ok', '设置已保存，定时任务已更新');
+								showResult('写入定时任务', true, out);
 								return out;
 							});
+						},
+						fail: function (err) {
+							showResult('写入定时任务', false, (err && err.message) || String(err));
 						}
 					})
-				])
+				]),
+				resultBox
 			])
 		]);
 	},
