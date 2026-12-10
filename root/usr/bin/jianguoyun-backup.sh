@@ -57,7 +57,7 @@ curl_error_msg() {
         3) echo "URL格式错误" ;;
         6) echo "无法解析主机（DNS失败）" ;;
         7) echo "无法连接到主机" ;;
-        28) echo "操作超时" ;;
+        28) echo "操作超时（连接或传输卡住了）" ;;
         35) echo "SSL连接错误" ;;
         56) echo "接收数据失败" ;;
         60) echo "SSL证书验证失败" ;;
@@ -93,6 +93,17 @@ ESTIMATE_COMPRESS_RATIO=2        # 压缩比（原始大小/压缩后大小，�
 DISK_SPACE_MARGIN=20             # 磁盘空间安全余量百分比
 
 CURL_RETRY=2
+# 传输卡死保护：服务器发到一半不再发数据、但连接一直挂着时，
+# 只靠 --max-time 要等满 30 分钟才报错。--speed-limit 让 curl 在
+# 连续 60 秒低于 1KB/s 时主动放弃，普通宽带备份远高于这个值。
+# busybox 的 curl 可能没有这个选项，先探测再用。
+CURL_STALL_OPT=""
+# 注意：不能拿 `curl --help` 去 grep。curl 7.81 的简版帮助里根本没有
+# --speed-limit（只有 `--help all` 才有），会探测成「不支持」。
+# 直接让 curl 解析一次这两个参数最可靠：不认识就会以 2 退出。
+if curl --speed-limit 1 --speed-time 1 --version >/dev/null 2>&1; then
+    CURL_STALL_OPT="--speed-limit 1024 --speed-time 60"
+fi
 # 日志轮转检查频率（每写N条日志检查一次）
 LOG_ROTATE_CHECK_INTERVAL=10
 CURL_TIMEOUT=30
@@ -1059,7 +1070,7 @@ webdav_curl_request() {
         local http_code
 
         if [ -s "$CURL_AUTH_FILE" ]; then
-            http_code=$(curl -s $CURL_SSL_OPT \
+            http_code=$(curl -s $CURL_SSL_OPT $CURL_STALL_OPT \
                 -o "$tmp_output" \
                 -w "%{http_code}" \
                 --config "$CURL_AUTH_FILE" \
@@ -1068,7 +1079,7 @@ webdav_curl_request() {
                 --max-time "$((CURL_TIMEOUT * max_time_mult))" \
                 "$@" "$url" 2>/dev/null) || curl_exit=$?
         else
-            http_code=$(curl -s $CURL_SSL_OPT \
+            http_code=$(curl -s $CURL_SSL_OPT $CURL_STALL_OPT \
                 -o "$tmp_output" \
                 -w "%{http_code}" \
                 --user "${WEBDAV_USER}:${WEBDAV_PASS}" \
