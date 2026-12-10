@@ -153,6 +153,13 @@ fetch_pkg() {
 	return 1
 }
 
+# 版本号归一：opkg/apk 里装的是 2.1.0-10，而发布清单惯用 2.1.0-r10。
+# 两者是同一个版本，比较前先抹平，否则更新页永远「无法比较」。
+norm_ver() {
+	# 统一成 X.Y.Z-rN 这种形式（opkg 装出来是 X.Y.Z-N，清单里是 -rN）
+	echo "$1" | sed 's/^\(.*[0-9.]\)-\([0-9][0-9]*\)$/\1-r\2/'
+}
+
 json_val() {
 	# json_val <键> <文件>
 	sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$2" | head -1
@@ -167,7 +174,7 @@ json_num() {
 # 只处理 OpenWrt 常见的 x.y.z-rN 形式；认不出来的版本号由调用方兜底处理。
 # 目的是别让本地自己编的高版本被「更新」成 CDN 上的低版本。
 ver_gt() {
-	awk -v a="$1" -v b="$2" 'BEGIN {
+	awk -v a="$(norm_ver "$1")" -v b="$(norm_ver "$2")" 'BEGIN {
 		if (a !~ /^[0-9]+(\.[0-9]+)*(-r[0-9]+)?$/ || b !~ /^[0-9]+(\.[0-9]+)*(-r[0-9]+)?$/)
 			exit 1
 		split(a, A, "-r"); split(b, B, "-r")
@@ -229,7 +236,7 @@ cmd_check() {
 	echo "base=$_base"
 	if [ -z "$_local" ]; then
 		echo "update=yes"
-	elif [ "$_ver" = "$_local" ]; then
+	elif [ "$(norm_ver "$_ver")" = "$(norm_ver "$_local")" ]; then
 		echo "update=no"
 	elif ver_gt "$_ver" "$_local"; then
 		echo "update=yes"
@@ -247,7 +254,7 @@ cmd_install() {
 	_sha=${2:-}
 	_size=${3:-0}
 
-	[ -n "$_file" ] && [ -n "$_sha" ] || { err "用法: selfupdate.sh install <文件> <sha256> <大小>"; exit 1; }
+	[ -n "$_file" ] && [ -n "$_sha" ] || { err "用法: jianguoyun-update.sh install <文件> <sha256> <大小>"; exit 1; }
 	case "$_file" in
 		-*|*/*|*..*|*[!A-Za-z0-9._-]*) err "文件名不合法：$_file"; exit 1 ;;
 	esac

@@ -17,7 +17,7 @@ LUCI_LICENSE:=GPL-3.0
 
 PKG_NAME:=luci-app-jianguoyun-backup
 PKG_VERSION:=2.1.0
-PKG_RELEASE:=10
+PKG_RELEASE:=11
 PKG_LICENSE:=GPL-3.0
 
 # conffiles / postinst / prerm 必须在 include luci.mk 之前定义：

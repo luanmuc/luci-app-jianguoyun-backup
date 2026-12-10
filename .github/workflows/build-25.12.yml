@@ -412,8 +412,54 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      # dist 只作为构建产物保留，不在 CI 里自动 commit/push main。
-      # 需要更新在线源时由维护者本地确认后手动发布。
+      # dist 是在线更新源：插件更新页读的就是 dist/manifest-<fmt>.json。
+      # 以前这里只上传 artifact 不更新 dist，结果更新页永远停在 r6，
+      # 后面这些修复用户在页面上根本下不到。push 到 main 时自动发布。
+      - name: 发布到 dist（在线更新源）
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -e
+          FMT="${{ env.PKG_FORMAT }}"
+          F=$(ls output/*.${FMT} 2>/dev/null | head -1)
+          [ -n "$F" ] || { echo "❌ 没有找到产物"; exit 1; }
+          SHA=$(sha256sum "$F" | awk '{print $1}')
+          SIZE=$(stat -c%s "$F")
+          VER=$(grep '^PKG_VERSION:=' Makefile | head -1 | cut -d= -f2- | tr -d ' ')
+          REL=$(grep '^PKG_RELEASE:=' Makefile | head -1 | cut -d= -f2- | tr -d ' ')
+          VER="${VER}-${REL:-1}"
+          NAME="${{ env.PLUGIN_NAME }}-${VER}.${FMT}"
+          if [ -f "dist/manifest-${FMT}.json" ] &&
+             grep -q "\"file\": \"$NAME\"" "dist/manifest-${FMT}.json" &&
+             grep -q "\"sha256\": \"$SHA\"" "dist/manifest-${FMT}.json"; then
+            echo "dist 已经是最新（文件名与 sha256 都相同），跳过"
+            exit 0
+          fi
+          mkdir -p dist
+          cp "$F" "dist/$NAME"
+          cat > "dist/manifest-${FMT}.json" <<EOF
+          {
+            "name": "${{ env.PLUGIN_NAME }}",
+            "version": "$VER",
+            "file": "$NAME",
+            "sha256": "$SHA",
+            "size": $SIZE,
+            "built": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dist/manifest-${FMT}.json "dist/$NAME"
+          if git diff --cached --quiet; then echo "dist 无变化，跳过提交"; exit 0; fi
+          git commit -m "release: ${VER} (${FMT})"
+          pushed=0
+          for i in 1 2 3 4 5; do
+            git pull --rebase --autostash origin main >/dev/null 2>&1 || true
+            if git push origin HEAD:main; then echo "dist 已推送"; pushed=1; break; fi
+            echo "第 $i 次推送失败，6 秒后重试"; sleep 6
+          done
+          [ "$pushed" = "1" ] || { echo "::error::dist 推送连续 5 次失败"; exit 1; }
+          curl -fsS "https://purge.jsdelivr.net/gh/${{ github.repository }}@main/dist/manifest-${FMT}.json" >/dev/null || true
+
       - name: Upload dist artifact
         uses: actions/upload-artifact@v4
         with:
